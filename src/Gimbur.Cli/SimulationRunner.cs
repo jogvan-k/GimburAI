@@ -63,6 +63,8 @@ internal record SimulationOptions
 {
     public required uint NumberOfGames { get; init; }
     public int Seed { get; init; }
+    public GameAllocation[]? Allocation { get; init; }
+    public double Oversample { get; init; } = 1;
     public int NumberOfPlayers { get; init; }
     public string? MapConfig { get; init; }
     public FileInfo? ExportPath { get; init; }
@@ -223,6 +225,7 @@ internal record StateRecord
     public required string SerializedState { get; init; }
     public required double[] Scores { get; init; }
     public int Simulations { get; init; }
+    public int SearchVisits { get; init; }
     public int ElapsedMs { get; init; }
     public double WinRate { get; init; }
 
@@ -294,6 +297,7 @@ internal record StateRecord
 /// <summary>Per-action diagnostics at a full-game MCTS root.</summary>
 internal record StateActionRecord
 {
+    public int? PolicyIndex { get; init; }
     public required string Action { get; init; }
     public required double[] Wins { get; init; }
     public int Visits { get; init; }
@@ -305,6 +309,7 @@ internal record StateActionRecord
 
 internal record StateActionOutcomeRecord
 {
+    public int Weight { get; init; }
     public required string Outcome { get; init; }
     public required double[] Wins { get; init; }
     public int Visits { get; init; }
@@ -433,6 +438,8 @@ internal record PlacementStateRecord
 /// </summary>
 internal record GameResult
 {
+    public string? SetupFamily { get; init; }
+    public GameOutcome? Outcome { get; init; }
     public required int Seed { get; init; }
     public required string Map { get; init; }
     public required int Players { get; init; }
@@ -465,6 +472,8 @@ internal record GameResult
 /// </summary>
 internal record PlacementGameResult
 {
+    public string? SetupFamily { get; init; }
+    public GameOutcome? Outcome { get; init; }
     public required int Seed { get; init; }
     public required string Map { get; init; }
     public required int Players { get; init; }
@@ -528,8 +537,26 @@ internal class SimulationRunner
 
     public int Run()
     {
+        if (!double.IsFinite(_options.Oversample) || _options.Oversample < 1)
+        {
+            Console.Error.WriteLine("Oversample must be finite and at least 1.");
+            return 2;
+        }
         var config = ResolveGameConfig();
         var playerCount = ResolvePlayerCount(config);
+        if (_options.Prior)
+        {
+            using var peer = new NnClient(_options.NnUrl);
+            try
+            {
+                peer.EnsureCompatibleModelAsync(config.Map.Topology, playerCount).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (ex is InvalidDataException or HttpRequestException or JsonException or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"Inference validation failed: {ex.Message}");
+                return 2;
+            }
+        }
 
         // Precompute symmetry permutations (same for all games with the same topology).
         var symmetryPerms = _options.Symmetries
@@ -586,6 +613,12 @@ internal class SimulationRunner
 
         // Prepare export: for JSONL, open a StreamWriter; for JSON, ensure the directory exists.
         var exportFormat = _options.ExportPath is not null ? _options.ExportFormat : ExportFormat.None;
+        var allocation = _options.Allocation;
+        if (allocation is not null && exportFormat != ExportFormat.Json)
+        {
+            Console.Error.WriteLine("Allocated simulations require a per-game JSON export directory.");
+            return 2;
+        }
         StreamWriter? exportWriter = null;
         string? exportDir = null;
         var exportLock = new object();
@@ -611,21 +644,57 @@ internal class SimulationRunner
             : _options.ExportPath?.Directory is { } parent
                 ? Path.Combine(parent.FullName, "discarded")
                 : Path.Combine(Environment.CurrentDirectory, "discarded");
+        using var outputLock = allocation is not null ? GameAllocation.LockOutput(exportDir!) : null;
         var attempted = 0;
         var nextAttempt = 0;
+        var inFlight = 0;
         var accepted = 0;
         var discarded = 0;
         var consecutiveDiscards = 0;
         string? stopReason = null;
         using var stop = new CancellationTokenSource();
         var targetGames = checked((int)_options.NumberOfGames);
+        var completed = new HashSet<int>();
+        if (allocation is not null)
+        {
+            var acceptedIndices = new HashSet<int>();
+            var outcomes = Directory.EnumerateFiles(exportDir!, "*.json")
+                .Select(path => (Path: path, Discarded: false));
+            if (Directory.Exists(discardedDir))
+                outcomes = outcomes.Concat(Directory.EnumerateFiles(discardedDir, "*.json")
+                    .Select(path => (Path: path, Discarded: true)));
+            foreach (var outcome in outcomes.OrderBy(item => File.GetLastWriteTimeUtc(item.Path)))
+            {
+                var game = GameAllocation.ReadOutcome(outcome.Path, out var acceptedIndex);
+                if (game.Attempt < 1 || game.Attempt > allocation.Length
+                    || allocation[game.Attempt - 1] != game || !completed.Add(game.Attempt))
+                    throw new InvalidDataException($"Outcome {outcome.Path} does not match the game allocation.");
+                attempted++;
+                if (outcome.Discarded)
+                {
+                    discarded++;
+                    consecutiveDiscards++;
+                }
+                else
+                {
+                    if (acceptedIndex is not int index || index <= 0 || !acceptedIndices.Add(index))
+                        throw new InvalidDataException($"Outcome {outcome.Path} has an invalid acceptance index.");
+                    accepted++;
+                    consecutiveDiscards = 0;
+                }
+            }
+            if (acceptedIndices.Any(index => index > accepted))
+                throw new InvalidDataException("Simulation acceptance sequence has missing games.");
+            stopReason = SimulationErrorPolicy.GetGenerationStopReason(
+                attempted, discarded, consecutiveDiscards, _options);
+        }
 
         // Create shared PriorClient when prior evaluation is enabled.
         IPriorClient? priorClient = null;
         IPriorClient? placementPriorClient = null;
         if (_options.Prior)
         {
-            priorClient = new PriorClient(_options.NnUrl);
+            priorClient = new PriorClient(_options.NnUrl, includeValues: isPlacementExport);
             if (isCombinedExport)
             {
                 placementPriorClient = priorClient;
@@ -660,103 +729,89 @@ internal class SimulationRunner
                     {
                         if (accepted >= targetGames || stopReason is not null)
                             break;
-                        attemptNumber = ++nextAttempt;
+                        var usefulWork = Math.Ceiling((targetGames - accepted) * _options.Oversample);
+                        if (inFlight >= usefulWork)
+                            break;
+                        do { attemptNumber = ++nextAttempt; }
+                        while (completed.Contains(attemptNumber));
+                        if (allocation is not null && attemptNumber > allocation.Length)
+                            break;
+                        inFlight++;
                     }
 
-                    var gameSeed = unchecked(_options.Seed + attemptNumber - 1);
-                    var rng = new Random(gameSeed);
+                    var game = allocation?[attemptNumber - 1];
+                    var gameSeed = game?.SetupSeed ?? unchecked(_options.Seed + attemptNumber - 1);
+                    var rng = new CatanGameRandom(gameSeed);
 
                     var gameStopwatch = Stopwatch.StartNew();
 
-                    if (isPlacementExport)
-                    {
-                    var result = RunSinglePlacementGame(config, playerCount, rng, gameSeed, attemptNumber, priorClient);
-                    gameStopwatch.Stop();
-                        lock (exportLock)
-                        {
-                            if (stopReason is not null || accepted >= targetGames)
-                                continue;
-                            attempted++;
-                            var reason = SimulationErrorPolicy.GetGameDiscardReason(result.EvaluationDiagnostics, _options);
-                            if (reason is not null)
-                            {
-                                discarded++;
-                                consecutiveDiscards++;
-                                if (exportFormat != ExportFormat.None)
-                                    WriteDiscardDiagnostic(discardedDir, result.Seed, result.Map, result.Players,
-                                        "initialPlacement", result.Winner, null, reason, result.EvaluationDiagnostics, jsonOptions);
-                            }
-                            else if (accepted < targetGames)
-                            {
-                                accepted++;
-                                consecutiveDiscards = 0;
-                                placementResults.Add((accepted, result, gameStopwatch.Elapsed));
-                                WriteAcceptedPlacement(result, symmetryPerms, exportFormat, exportWriter, exportDir, jsonOptions);
-                            }
-                            stopReason = SimulationErrorPolicy.GetGenerationStopReason(
-                                attempted, discarded, consecutiveDiscards, _options);
-                            if (accepted >= targetGames || stopReason is not null)
-                                stop.Cancel();
-                        }
-
-                    if (!_quiet)
-                    {
-                        Console.WriteLine(
-                            $"Attempt {attemptNumber}: {result.States.Count} placement states, " +
-                            $"{gameStopwatch.Elapsed.TotalSeconds:F1}s");
-                    }
-                    }
-                    else
-                    {
+                    var placement = isPlacementExport
+                        ? RunSinglePlacementGame(config, playerCount, rng, gameSeed, attemptNumber, priorClient, stop.Token)
+                        : null;
                     var combined = isCombinedExport
                         ? RunSingleCombinedGame(config, playerCount, rng, gameSeed, attemptNumber,
-                            placementPriorClient, priorClient)
+                            placementPriorClient, priorClient, stop.Token)
                         : null;
-                    var result = combined?.Game
-                        ?? RunSingleGame(config, playerCount, rng, gameSeed, attemptNumber, priorClient);
+                    var result = isPlacementExport ? null : combined?.Game
+                        ?? RunGame(config, playerCount, rng, gameSeed, attemptNumber, priorClient, null, null, stop.Token);
                     gameStopwatch.Stop();
-                        lock (exportLock)
+
+                    lock (exportLock)
+                    {
+                        inFlight--;
+                        if (stopReason is not null || accepted >= targetGames)
+                            continue;
+                        attempted++;
+                        var outcome = placement?.Outcome ?? result?.Outcome;
+                        var diagnostics = placement?.EvaluationDiagnostics ?? result!.EvaluationDiagnostics;
+                        var reason = outcome?.Kind == GameOutcome.Invalid
+                            ? "game ended with no adjudicated outcome"
+                            : SimulationErrorPolicy.GetGameDiscardReason(diagnostics, _options);
+                        if (reason is not null)
                         {
-                            if (stopReason is not null || accepted >= targetGames)
-                                continue;
-                            attempted++;
-                            var reason = SimulationErrorPolicy.GetGameDiscardReason(result.EvaluationDiagnostics, _options);
-                            if (reason is not null)
-                            {
-                                discarded++;
-                                consecutiveDiscards++;
-                                if (exportFormat != ExportFormat.None)
-                                    WriteDiscardDiagnostic(discardedDir, result.Seed, result.Map, result.Players,
-                                        "gameState", result.Winner, result.Turns, reason, result.EvaluationDiagnostics, jsonOptions);
-                            }
-                            else if (accepted < targetGames)
-                            {
-                                accepted++;
-                                consecutiveDiscards = 0;
-                                if (combined is not null)
-                                {
-                                    combinedResults.Add((accepted, combined, gameStopwatch.Elapsed));
-                                    WriteAcceptedCombined(combined, symmetryPerms, exportFormat, exportWriter, exportDir, jsonOptions);
-                                }
-                                else
-                                {
-                                    gameResults.Add((accepted, result, gameStopwatch.Elapsed));
-                                    WriteAcceptedGame(result, symmetryPerms, exportFormat, exportWriter, exportDir, jsonOptions);
-                                }
-                            }
-                            stopReason = SimulationErrorPolicy.GetGenerationStopReason(
-                                attempted, discarded, consecutiveDiscards, _options);
-                            if (accepted >= targetGames || stopReason is not null)
-                                stop.Cancel();
+                            discarded++;
+                            consecutiveDiscards++;
+                            if (exportFormat != ExportFormat.None)
+                                WriteDiscardDiagnostic(discardedDir, gameSeed, _options.MapConfig ?? "standard", playerCount,
+                                    placement is null ? "gameState" : "initialPlacement", placement?.Winner ?? result!.Winner,
+                                    result?.Turns, reason, diagnostics, jsonOptions, game);
                         }
+                        else
+                        {
+                            accepted++;
+                            consecutiveDiscards = 0;
+                            if (placement is not null)
+                            {
+                                placementResults.Add((accepted, placement, gameStopwatch.Elapsed));
+                                WriteAcceptedPlacement(placement, symmetryPerms, exportFormat, exportWriter, exportDir,
+                                    jsonOptions, game, accepted);
+                            }
+                            else if (combined is not null)
+                            {
+                                combinedResults.Add((accepted, combined, gameStopwatch.Elapsed));
+                                WriteAcceptedCombined(combined, symmetryPerms, exportFormat, exportWriter, exportDir,
+                                    jsonOptions, game, accepted);
+                            }
+                            else
+                            {
+                                gameResults.Add((accepted, result!, gameStopwatch.Elapsed));
+                                WriteAcceptedGame(result!, symmetryPerms, exportFormat, exportWriter, exportDir,
+                                    jsonOptions, game, accepted);
+                            }
+                        }
+                        stopReason = SimulationErrorPolicy.GetGenerationStopReason(
+                            attempted, discarded, consecutiveDiscards, _options);
+                        if (accepted >= targetGames || stopReason is not null)
+                            stop.Cancel();
+                    }
 
                     if (!_quiet)
                     {
+                        var details = placement is not null
+                            ? $"{placement.States.Count} placement states"
+                            : $"{result!.States.Count} states, winner=P{result.Winner}, turns={result.Turns}";
                         Console.WriteLine(
-                            $"Attempt {attemptNumber}: {result.States.Count} states, " +
-                            $"winner=P{result.Winner}, turns={result.Turns}, " +
-                            $"{gameStopwatch.Elapsed.TotalSeconds:F1}s");
-                    }
+                            $"Attempt {attemptNumber}: {details}, {gameStopwatch.Elapsed.TotalSeconds:F1}s");
                     }
                 }
             });
@@ -776,6 +831,8 @@ internal class SimulationRunner
         Console.WriteLine($"Simulation attempts: {attempted}, accepted: {accepted}, discarded: {discarded}");
         if (stopReason is not null)
             Console.Error.WriteLine($"Simulation stopped: {stopReason}");
+        else if (allocation is not null && accepted < targetGames)
+            Console.Error.WriteLine($"Simulation exhausted its allocation at {accepted}/{targetGames} accepted games.");
 
         if (isPlacementExport)
         {
@@ -834,7 +891,7 @@ internal class SimulationRunner
 
     private static void WriteAcceptedGame(
         GameResult result, ImmutableArray<SymmetryPermutation> symmetryPerms, ExportFormat format,
-        StreamWriter? writer, string? exportDir, JsonSerializerOptions options)
+        StreamWriter? writer, string? exportDir, JsonSerializerOptions options, GameAllocation? game, int acceptedIndex)
     {
         if (format == ExportFormat.Jsonl && writer is not null)
         {
@@ -843,14 +900,13 @@ internal class SimulationRunner
         }
         else if (format == ExportFormat.Json && exportDir is not null)
         {
-            File.WriteAllText(Path.Combine(exportDir, $"{Guid.NewGuid()}.json"),
-                SerializeGameJson(result, symmetryPerms, options), new UTF8Encoding(false));
+            WriteGameFile(exportDir, SerializeGameJson(result, symmetryPerms, options), game, acceptedIndex);
         }
     }
 
     private static void WriteAcceptedPlacement(
         PlacementGameResult result, ImmutableArray<SymmetryPermutation> symmetryPerms, ExportFormat format,
-        StreamWriter? writer, string? exportDir, JsonSerializerOptions options)
+        StreamWriter? writer, string? exportDir, JsonSerializerOptions options, GameAllocation? game, int acceptedIndex)
     {
         var obj = BuildPlacementGameJsonObject(result, symmetryPerms);
         if (format == ExportFormat.Jsonl && writer is not null)
@@ -861,14 +917,13 @@ internal class SimulationRunner
         else if (format == ExportFormat.Json && exportDir is not null)
         {
             var pretty = new JsonSerializerOptions(options) { WriteIndented = true };
-            File.WriteAllText(Path.Combine(exportDir, $"{Guid.NewGuid()}.json"),
-                JsonSerializer.Serialize(obj, pretty), new UTF8Encoding(false));
+            WriteGameFile(exportDir, JsonSerializer.Serialize(obj, pretty), game, acceptedIndex);
         }
     }
 
     private static void WriteAcceptedCombined(
         CombinedGameResult result, ImmutableArray<SymmetryPermutation> symmetryPerms, ExportFormat format,
-        StreamWriter? writer, string? exportDir, JsonSerializerOptions options)
+        StreamWriter? writer, string? exportDir, JsonSerializerOptions options, GameAllocation? game, int acceptedIndex)
     {
         var obj = BuildCombinedGameJsonObject(result, symmetryPerms);
         if (format == ExportFormat.Jsonl && writer is not null)
@@ -879,20 +934,28 @@ internal class SimulationRunner
         else if (format == ExportFormat.Json && exportDir is not null)
         {
             var pretty = new JsonSerializerOptions(options) { WriteIndented = true };
-            File.WriteAllText(Path.Combine(exportDir, $"{Guid.NewGuid()}.json"),
-                JsonSerializer.Serialize(obj, pretty), new UTF8Encoding(false));
+            WriteGameFile(exportDir, JsonSerializer.Serialize(obj, pretty), game, acceptedIndex);
         }
+    }
+
+    private static void WriteGameFile(string directory, string json, GameAllocation? game, int? acceptedIndex = null)
+    {
+        var id = game?.GameId ?? Guid.NewGuid().ToString();
+        GameAllocation.WriteAtomic(Path.Combine(directory, $"{id}.json"), game?.SerializeOutcome(json, acceptedIndex) ?? json);
     }
 
     private static void WriteDiscardDiagnostic(
         string directory, int seed, string map, int players, string exportType, int winner, int? turns,
-        string reason, EvaluationDiagnostics diagnostics, JsonSerializerOptions options)
+        string reason, EvaluationDiagnostics diagnostics, JsonSerializerOptions options, GameAllocation? game)
     {
         Directory.CreateDirectory(directory);
         var payload = new { seed, map, players, exportType, winner, turns, reason, evaluationDiagnostics = diagnostics };
         var pretty = new JsonSerializerOptions(options) { WriteIndented = true };
-        File.WriteAllText(Path.Combine(directory, $"discarded-{seed}.json"),
-            JsonSerializer.Serialize(payload, pretty), new UTF8Encoding(false));
+        var json = JsonSerializer.Serialize(payload, pretty);
+        if (game is not null)
+            WriteGameFile(directory, json, game);
+        else
+            File.WriteAllText(Path.Combine(directory, $"discarded-{seed}.json"), json, new UTF8Encoding(false));
     }
 
     /// <summary>
@@ -988,6 +1051,7 @@ internal class SimulationRunner
     private static StateActionRecord CreateStateActionRecord(
         Kjarni.MCTS.Types.MCTSState mctsRoot,
         CoreAction action,
+        CatanPolicySerializer policy,
         int actionIndex,
         int playerIndex,
         bool selected,
@@ -1016,6 +1080,7 @@ internal class SimulationRunner
                 outcomes.Add(new StateActionOutcomeRecord
                 {
                     Outcome = DescribeOutcome(stochastic, outcomeState, outcomeIndex),
+                    Weight = ruleOutcomes[outcomeIndex].Item1,
                     Wins = outcomeWins,
                     Visits = outcomeVisits,
                     WinRate = outcomeVisits > 0 && playerIndex < outcomeWins.Length
@@ -1032,6 +1097,7 @@ internal class SimulationRunner
         return new StateActionRecord
         {
             Action = DescribeAction(coreAction),
+            PolicyIndex = policy.IndexOf(coreAction.OriginState, coreAction),
             Wins = wins,
             Visits = visits,
             WinRate = winRate,
@@ -1213,7 +1279,8 @@ internal class SimulationRunner
         Kjarni.MCTS.Types.MCTSState mctsRoot,
         Kjarni.MCTS.Types.LogInfo logInfo,
         int selectedActionIndex,
-        string? selectedOutcome)
+        string? selectedOutcome,
+        int searchVisits)
     {
         var winCounts = mctsRoot.WinCounts is { Length: > 0 }
             ? (double[])mctsRoot.WinCounts.Clone()
@@ -1234,6 +1301,7 @@ internal class SimulationRunner
             SerializedState = serialized,
             Scores = state.Scores(),
             Simulations = logInfo.simulations,
+            SearchVisits = searchVisits,
             ElapsedMs = (int)logInfo.elapsedTime.TotalMilliseconds,
             WinRate = winRate,
             Wins = winCounts,
@@ -1242,7 +1310,7 @@ internal class SimulationRunner
                 ? (double[])values.Value.Clone()
                 : null,
             Actions = CreateStateActionRecords(
-                state.Actions(), mctsRoot, playerIndex, selectedActionIndex, selectedOutcome),
+                state, mctsRoot, playerIndex, selectedActionIndex, selectedOutcome),
             ReachedTerminal = logInfo.reachedTerminal,
             PriorNodesRequested = logInfo.priorNodesRequested,
             PriorResponsesOrphaned = logInfo.priorResponsesOrphaned,
@@ -1260,12 +1328,14 @@ internal class SimulationRunner
     }
 
     private static List<StateActionRecord> CreateStateActionRecords(
-        CoreAction[] actions,
+        CatanState state,
         Kjarni.MCTS.Types.MCTSState mctsRoot,
         int playerIndex,
         int selectedActionIndex,
         string? selectedOutcome)
     {
+        var actions = state.Actions();
+        var policy = new CatanPolicySerializer(state.Board.Topology, state.PlayerCount);
         var result = new List<StateActionRecord>(actions.Length);
         var flattenedPriorOffset = 0;
         for (var actionIndex = 0; actionIndex < actions.Length; actionIndex++)
@@ -1273,6 +1343,7 @@ internal class SimulationRunner
             result.Add(CreateStateActionRecord(
                 mctsRoot,
                 actions[actionIndex],
+                policy,
                 actionIndex,
                 playerIndex,
                 actionIndex == selectedActionIndex,
@@ -1291,10 +1362,8 @@ internal class SimulationRunner
         CoreAction? forcedAction = null,
         string? selectedOutcome = null)
     {
-        var wins = new double[state.PlayerCount];
-        if (state.WinnerPlayer > 0)
-            wins[state.WinnerPlayer - 1] = 1.0;
-        else if (forcedAction is { IsStochastic: true })
+        var wins = state.WinnerPlayer > 0 ? state.TerminalUtilities() : new double[state.PlayerCount];
+        if (state.WinnerPlayer == 0 && forcedAction is { IsStochastic: true })
         {
             var stochastic = (CatanStochasticAction)((CoreAction.Stochastic)forcedAction).Item;
             var outcomes = stochastic.Outcomes();
@@ -1303,8 +1372,9 @@ internal class SimulationRunner
                 var totalWeight = outcomes.Sum(outcome => outcome.Item1);
                 foreach (var outcome in outcomes)
                 {
-                    var winner = ((CatanState)outcome.Item2).WinnerPlayer;
-                    wins[winner - 1] += outcome.Item1 / (double)totalWeight;
+                    var utilities = ((CatanState)outcome.Item2).TerminalUtilities();
+                    for (var seat = 0; seat < utilities.Length; seat++)
+                        wins[seat] += utilities[seat] * outcome.Item1 / totalWeight;
                 }
             }
         }
@@ -1320,15 +1390,16 @@ internal class SimulationRunner
                 for (var outcomeIndex = 0; outcomeIndex < ruleOutcomes.Length; outcomeIndex++)
                 {
                     var outcomeState = (CatanState)ruleOutcomes[outcomeIndex].Item2;
-                    var outcomeWins = new double[state.PlayerCount];
-                    if (outcomeState.WinnerPlayer > 0)
-                        outcomeWins[outcomeState.WinnerPlayer - 1] = 1.0;
+                    var outcomeWins = outcomeState.WinnerPlayer > 0
+                        ? outcomeState.TerminalUtilities()
+                        : [];
                     outcomes.Add(new StateActionOutcomeRecord
                     {
                         Outcome = DescribeOutcome(stochastic, outcomeState, outcomeIndex),
-                        Wins = outcomeWins.Sum() > 0 ? outcomeWins : [],
+                        Weight = ruleOutcomes[outcomeIndex].Item1,
+                        Wins = outcomeWins,
                         Visits = 0,
-                        WinRate = outcomeWins[state.CurrentPlayer - 1],
+                        WinRate = outcomeWins.Length > 0 ? outcomeWins[state.CurrentPlayer - 1] : 0.0,
                         ModelPrior = null,
                         Selected = selectedOutcome == DescribeOutcome(stochastic, outcomeState, outcomeIndex),
                     });
@@ -1337,6 +1408,8 @@ internal class SimulationRunner
             actions.Add(new StateActionRecord
             {
                 Action = DescribeAction(coreAction),
+                PolicyIndex = new CatanPolicySerializer(state.Board.Topology, state.PlayerCount)
+                    .IndexOf(state, coreAction),
                 Wins = resolved ? (double[])wins.Clone() : [],
                 Visits = 0,
                 WinRate = resolved ? wins[state.CurrentPlayer - 1] : 0.0,
@@ -1362,27 +1435,19 @@ internal class SimulationRunner
         };
     }
 
-    private GameResult RunSingleGame(
-        GameConfig config,
-        int playerCount,
-        Random rng,
-        int gameSeed,
-        int gameNumber,
-        IPriorClient? priorClient)
-        => RunGame(config, playerCount, rng, gameSeed, gameNumber, priorClient, null, null);
-
     private CombinedGameResult RunSingleCombinedGame(
         GameConfig config,
         int playerCount,
-        Random rng,
+        CatanGameRandom rng,
         int gameSeed,
         int gameNumber,
         IPriorClient? placementPriorClient,
-        IPriorClient? statePriorClient)
+        IPriorClient? statePriorClient,
+        CancellationToken cancellation)
     {
         var placementStates = new List<PlacementStateRecord>();
         var game = RunGame(config, playerCount, rng, gameSeed, gameNumber, statePriorClient,
-            placementPriorClient, placementStates);
+            placementPriorClient, placementStates, cancellation);
         return new CombinedGameResult
         {
             Game = game,
@@ -1395,14 +1460,15 @@ internal class SimulationRunner
     private GameResult RunGame(
         GameConfig config,
         int playerCount,
-        Random rng,
+        CatanGameRandom rng,
         int gameSeed,
         int gameNumber,
         IPriorClient? statePriorClient,
         IPriorClient? placementPriorClient,
-        List<PlacementStateRecord>? placementStates)
+        List<PlacementStateRecord>? placementStates,
+        CancellationToken cancellation)
     {
-        var state = new CatanState(config, playerCount, rng);
+        var state = new CatanState(config, playerCount, rng.Setup);
         var combined = placementStates is not null;
         var leafBoundary = _options.PlacementOnly || combined
             ? Microsoft.FSharp.Core.FSharpOption<Microsoft.FSharp.Core.FSharpFunc<Kjarni.ICoreState, bool>>.Some(
@@ -1430,9 +1496,9 @@ internal class SimulationRunner
             _options.DrainTimeoutMs,
             _options.RootDirichletAlpha,
             _options.RootDirichletEpsilon,
-            Microsoft.FSharp.Core.FSharpOption<Random>.Some(rng));
+            Microsoft.FSharp.Core.FSharpOption<Random>.Some(rng.Exploration));
         var placementPhase = combined && state.TurnNumber == 0;
-        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(CreateMctsConfig(placementPhase));
+        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(CreateMctsConfig(placementPhase), rng.Search);
         var states = new List<StateRecord>();
         var evaluationDiagnostics = new EvaluationDiagnostics();
 
@@ -1454,12 +1520,13 @@ internal class SimulationRunner
 
         while (state.WinnerPlayer == 0)
         {
+            cancellation.ThrowIfCancellationRequested();
             var isPlacementPhase = combined && state.TurnNumber == 0;
             if (placementPhase != isPlacementPhase)
             {
                 placementPhase = isPlacementPhase;
                 mctsRoot = null;
-                mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(CreateMctsConfig(placementPhase));
+                mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(CreateMctsConfig(placementPhase), rng.Search);
             }
             var actions = state.Actions();
             if (actions.Length == 0) break;
@@ -1467,7 +1534,7 @@ internal class SimulationRunner
             if (actions.Length == 1 && isPlacementPhase)
             {
                 // Placement policy training only records genuine decisions.
-                state = (CatanState)UnwrapCoreAction(actions[0]).DoCoreAction();
+                state = UnwrapCoreAction(actions[0]).Sample(rng.Environment);
                 mctsRoot = AdvanceMctsRoot(mctsRoot, 0, (ICoreState)state);
             }
             else
@@ -1488,22 +1555,27 @@ internal class SimulationRunner
 
                 // Reuse the existing tree if available; otherwise create a fresh root.
                 mctsRoot ??= new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
-                mcts.RunSimulation(mctsRoot);
+                var previousVisits = mctsRoot.Rollouts;
+                mcts.RunSimulation(mctsRoot, cancellation);
+                cancellation.ThrowIfCancellationRequested();
                 var temperature = searchedDecisions < _options.TemperatureMoves
                     ? _options.VisitTemperature
                     : 0.0;
-                var selectedActionIndex = SelectActionByVisitTemperature(mctsRoot, temperature, rng);
+                var selectedActionIndex = SelectActionByVisitTemperature(mctsRoot, temperature, rng.Exploration);
                 searchedDecisions++;
                 var logInfo = mcts.LatestLogInfo();
                 evaluationDiagnostics.Add(logInfo);
 
                 CatanState? selectedResult = null;
                 string? selectedOutcome = null;
-                if (selectedActionIndex >= 0 && selectedActionIndex < actions.Length)
+                var shouldApply = selectedActionIndex >= 0 && selectedActionIndex < actions.Length
+                    && (combined || !mctsRoot.Actions[selectedActionIndex].IsHorizonAction);
+                if (shouldApply)
                 {
-                    selectedResult = (CatanState)UnwrapCoreAction(actions[selectedActionIndex]).DoCoreAction();
-                    if (UnwrapCoreAction(actions[selectedActionIndex]) is CatanStochasticAction stochastic)
-                        selectedOutcome = DescribeOutcome(stochastic, selectedResult, outcomeIndex: 0);
+                    var selectedAction = UnwrapCoreAction(actions[selectedActionIndex]);
+                    selectedResult = selectedAction.Sample(rng.Environment, out var outcomeIndex);
+                    if (selectedAction is CatanStochasticAction stochastic && outcomeIndex is int index)
+                        selectedOutcome = DescribeOutcome(stochastic, selectedResult, index);
                 }
 
                 states.Add(CreateStateRecord(
@@ -1511,8 +1583,9 @@ internal class SimulationRunner
                     serialized,
                     mctsRoot,
                     logInfo,
-                    selectedActionIndex,
-                    selectedOutcome));
+                    shouldApply ? selectedActionIndex : -1,
+                    selectedOutcome,
+                    mctsRoot.Rollouts - previousVisits));
 
                 if (isPlacementPhase
                     && state.Stage is TurnStage.PlaceFirstSettlement or TurnStage.PlaceFirstRoad
@@ -1523,13 +1596,8 @@ internal class SimulationRunner
                 }
 
                 // Apply the best action from MCTS and advance the tree.
-                if (selectedActionIndex >= 0 && selectedActionIndex < actions.Length)
+                if (shouldApply)
                 {
-                    // When the best action is a HorizonAction, the search has reached
-                    // the expansion boundary — stop the game loop.
-                    if (mctsRoot.Actions[selectedActionIndex].IsHorizonAction && !combined)
-                        break;
-
                     state = selectedResult!;
                     mctsRoot = AdvanceMctsRoot(mctsRoot, selectedActionIndex, (ICoreState)state);
                 }
@@ -1578,6 +1646,8 @@ internal class SimulationRunner
 
         return new GameResult
         {
+            Outcome = GameOutcome.AfterPlay(state, totalActions >= maxTotalActions || state.TurnNumber > 500),
+            SetupFamily = BoardSymmetry.SetupFamilyId(config.Map.Topology, boardSerialized),
             Seed = gameSeed,
             Map = _options.MapConfig ?? "standard",
             Players = playerCount,
@@ -1601,12 +1671,13 @@ internal class SimulationRunner
     private PlacementGameResult RunSinglePlacementGame(
         GameConfig config,
         int playerCount,
-        Random rng,
+        CatanGameRandom rng,
         int gameSeed,
         int gameNumber,
-        IPriorClient? priorClient)
+        IPriorClient? priorClient,
+        CancellationToken cancellation)
     {
-        var state = new CatanState(config, playerCount, rng);
+        var state = new CatanState(config, playerCount, rng.Setup);
         var leafBoundary = Microsoft.FSharp.Core.FSharpOption<Microsoft.FSharp.Core.FSharpFunc<Kjarni.ICoreState, bool>>.Some(
             Microsoft.FSharp.Core.FuncConvert.FromFunc<Kjarni.ICoreState, bool>(IsPlacementLeafBoundary));
         var priorOption = priorClient is null
@@ -1628,8 +1699,8 @@ internal class SimulationRunner
             _options.DrainTimeoutMs,
             _options.RootDirichletAlpha,
             _options.RootDirichletEpsilon,
-            Microsoft.FSharp.Core.FSharpOption<Random>.Some(rng));
-        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(mctsConfig);
+            Microsoft.FSharp.Core.FSharpOption<Random>.Some(rng.Exploration));
+        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(mctsConfig, rng.Search);
         var placementStates = new List<PlacementStateRecord>();
         var evaluationDiagnostics = new EvaluationDiagnostics();
 
@@ -1643,6 +1714,7 @@ internal class SimulationRunner
 
         while (state.WinnerPlayer == 0)
         {
+            cancellation.ThrowIfCancellationRequested();
             var actions = state.Actions();
             if (actions.Length == 0) break;
 
@@ -1651,13 +1723,14 @@ internal class SimulationRunner
 
             if (actions.Length == 1)
             {
-                state = (CatanState)UnwrapCoreAction(actions[0]).DoCoreAction();
+                state = UnwrapCoreAction(actions[0]).Sample(rng.Environment);
                 mctsRoot = AdvanceMctsRoot(mctsRoot, 0, (ICoreState)state);
             }
             else if (isPlacementStage)
             {
                 mctsRoot ??= new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
-                mcts.RunSimulation(mctsRoot);
+                mcts.RunSimulation(mctsRoot, cancellation);
+                cancellation.ThrowIfCancellationRequested();
                 var bestPath = extractBestPath(mctsRoot);
                 var logInfo = mcts.LatestLogInfo();
                 evaluationDiagnostics.Add(logInfo);
@@ -1667,7 +1740,7 @@ internal class SimulationRunner
                 // Apply the best action and advance.
                 if (!bestPath.IsEmpty && bestPath.Head < actions.Length)
                 {
-                    state = (CatanState)UnwrapCoreAction(actions[bestPath.Head]).DoCoreAction();
+                    state = UnwrapCoreAction(actions[bestPath.Head]).Sample(rng.Environment);
                     mctsRoot = AdvanceMctsRoot(mctsRoot, bestPath.Head, (ICoreState)state);
                 }
                 else
@@ -1679,7 +1752,8 @@ internal class SimulationRunner
             {
                 // Road stage or any other non-settlement stage: run MCTS and apply best action.
                 mctsRoot ??= new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
-                mcts.RunSimulation(mctsRoot);
+                mcts.RunSimulation(mctsRoot, cancellation);
+                cancellation.ThrowIfCancellationRequested();
                 var bestPath = extractBestPath(mctsRoot);
                 evaluationDiagnostics.Add(mcts.LatestLogInfo());
 
@@ -1687,7 +1761,7 @@ internal class SimulationRunner
                 {
                     if (mctsRoot.Actions[bestPath.Head].IsHorizonAction)
                         break;
-                    state = (CatanState)UnwrapCoreAction(actions[bestPath.Head]).DoCoreAction();
+                    state = UnwrapCoreAction(actions[bestPath.Head]).Sample(rng.Environment);
                     mctsRoot = AdvanceMctsRoot(mctsRoot, bestPath.Head, (ICoreState)state);
                 }
                 else
@@ -1706,10 +1780,11 @@ internal class SimulationRunner
                && state.TurnNumber > 0
                && totalActions < maxTotalActions)
         {
+            cancellation.ThrowIfCancellationRequested();
             var actions = state.Actions();
             if (actions.Length == 0) break;
-            var action = actions[rng.Next(actions.Length)];
-            state = (CatanState)UnwrapCoreAction(action).DoCoreAction();
+            var action = actions[rng.Exploration.Next(actions.Length)];
+            state = UnwrapCoreAction(action).Sample(rng.Environment);
             totalActions++;
         }
 
@@ -1740,6 +1815,8 @@ internal class SimulationRunner
 
         return new PlacementGameResult
         {
+            Outcome = GameOutcome.AfterPlay(state, totalActions >= maxTotalActions),
+            SetupFamily = BoardSymmetry.SetupFamilyId(config.Map.Topology, boardSerialized),
             Seed = gameSeed,
             Map = _options.MapConfig ?? "standard",
             Players = playerCount,
@@ -1948,6 +2025,7 @@ internal class SimulationRunner
         GameResult game,
         ImmutableArray<SymmetryPermutation> symmetryPerms)
     {
+        var policy = new CatanPolicySerializer(TopologyForExport(game.Map), game.Players);
         var boardPermutations = symmetryPerms.Length > 0
             ? symmetryPerms.Select(p => BoardSymmetry.PermuteBoard(game.BoardSerialized, p)).ToArray()
             : Array.Empty<string>();
@@ -1955,10 +2033,15 @@ internal class SimulationRunner
         return new
         {
             version = 1,
+            rulesId = GameConfig.RulesId,
+            stateSchema = CatanState.StateSchemaId,
+            policySchema = CatanPolicySerializer.SchemaId,
             game.Seed,
             game.Map,
             game.Players,
             game.Winner,
+            game.Outcome,
+            game.SetupFamily,
             game.Turns,
             constraints = new
             {
@@ -1980,6 +2063,7 @@ internal class SimulationRunner
                 s.SerializedState,
                 s.Scores,
                 s.Simulations,
+                s.SearchVisits,
                 s.ElapsedMs,
                  s.WinRate,
                 s.Wins,
@@ -1987,7 +2071,11 @@ internal class SimulationRunner
                 s.ModelValue,
                  actions = s.Actions.Select(a => new
                  {
-                     a.Action,
+                      a.Action,
+                      a.PolicyIndex,
+                      permutationPolicyIndices = a.PolicyIndex is int index
+                          ? symmetryPerms.Select(permutation => policy.TransformIndex(index, permutation)).ToArray()
+                          : null,
                      a.Wins,
                      a.Visits,
                      a.WinRate,
@@ -1995,7 +2083,8 @@ internal class SimulationRunner
                      a.Selected,
                      outcomes = a.Outcomes.Select(outcome => new
                      {
-                         outcome.Outcome,
+                          outcome.Outcome,
+                          outcome.Weight,
                          outcome.Wins,
                          outcome.Visits,
                          outcome.WinRate,
@@ -2032,6 +2121,13 @@ internal class SimulationRunner
         };
     }
 
+    private static BoardTopology TopologyForExport(string map) => map.ToLowerInvariant() switch
+    {
+        "mini" or "m" => BoardTopology.Mini,
+        "small" or "sm" => BoardTopology.Small,
+        _ => BoardTopology.Standard,
+    };
+
     /// <summary>
     /// Builds the anonymous object representing a placement game result for JSON serialization.
     /// </summary>
@@ -2053,10 +2149,13 @@ internal class SimulationRunner
 
         return new
         {
+            rulesId = GameConfig.RulesId,
             game.Seed,
             game.Map,
             game.Players,
             game.Winner,
+            game.Outcome,
+            game.SetupFamily,
             exportType = "initialPlacement",
             constraints = new
             {
@@ -2122,12 +2221,8 @@ internal class SimulationRunner
         ImmutableArray<SymmetryPermutation> symmetryPerms)
     {
         var game = combined.Game;
-        var topology = game.Map.ToLowerInvariant() switch
-        {
-            "mini" or "m" => BoardTopology.Mini,
-            "small" or "sm" => BoardTopology.Small,
-            _ => BoardTopology.Standard,
-        };
+        var topology = TopologyForExport(game.Map);
+        var policy = new CatanPolicySerializer(topology, game.Players);
         var actionSerializer = PlacementActionSerializer.ForTopology(topology);
         var boardPermutations = symmetryPerms.Length > 0
             ? symmetryPerms.Select(p => BoardSymmetry.PermuteBoard(game.BoardSerialized, p)).ToArray()
@@ -2136,10 +2231,15 @@ internal class SimulationRunner
         return new
         {
             version = 1,
+            rulesId = GameConfig.RulesId,
+            stateSchema = CatanState.StateSchemaId,
+            policySchema = CatanPolicySerializer.SchemaId,
             game.Seed,
             game.Map,
             game.Players,
             game.Winner,
+            game.Outcome,
+            game.SetupFamily,
             game.Turns,
             exportType = "placementAndState",
             constraints = new
@@ -2191,6 +2291,7 @@ internal class SimulationRunner
                 s.SerializedState,
                 s.Scores,
                 s.Simulations,
+                s.SearchVisits,
                 s.ElapsedMs,
                  s.WinRate,
                   s.Wins,
@@ -2198,7 +2299,11 @@ internal class SimulationRunner
                   s.ModelValue,
                  actions = s.Actions.Select(a => new
                  {
-                     a.Action,
+                      a.Action,
+                      a.PolicyIndex,
+                      permutationPolicyIndices = a.PolicyIndex is int index
+                          ? symmetryPerms.Select(permutation => policy.TransformIndex(index, permutation)).ToArray()
+                          : null,
                      a.Wins,
                      a.Visits,
                      a.WinRate,
@@ -2206,7 +2311,8 @@ internal class SimulationRunner
                      a.Selected,
                      outcomes = a.Outcomes.Select(outcome => new
                      {
-                         outcome.Outcome,
+                          outcome.Outcome,
+                          outcome.Weight,
                          outcome.Wins,
                          outcome.Visits,
                          outcome.WinRate,

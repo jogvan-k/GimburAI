@@ -79,10 +79,37 @@ internal static class RootCommandFactory
 
         rootCommand.Subcommands.Add(CreateSimulateCommand(globals));
         rootCommand.Subcommands.Add(CreateBenchmarkCommand(globals));
+        rootCommand.Subcommands.Add(CreateReplayCommand());
 
         rootCommand.SetAction(parserResults => Console.WriteLine("Gimbur CLI – use --help to explore commands."));
 
         return rootCommand;
+    }
+
+    private static Command CreateReplayCommand()
+    {
+        var data = new Option<DirectoryInfo>("--data") { Required = true };
+        var count = new Option<int>("--games") { DefaultValueFactory = _ => 20 };
+        var command = new Command("replay", "Validate recorded full-state games against seeded chance and legal moves.")
+        {
+            data, count,
+        };
+        command.SetAction(result =>
+        {
+            try
+            {
+                var (games, moves) = RecordedGameReplay.Verify(result.GetValue(data)!, result.GetValue(count));
+                Console.WriteLine($"Verified {games} recorded games and {moves} legal transitions.");
+                return 0;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException
+                or KeyNotFoundException or InvalidOperationException or ArgumentOutOfRangeException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 2;
+            }
+        });
+        return command;
     }
 
     private static Command CreateSimulateCommand(dynamic globals)
@@ -364,6 +391,9 @@ internal static class RootCommandFactory
             {
                 NumberOfGames = noOfGames,
                 Seed = seed,
+                Allocation = GameAllocation.Load(cfg),
+                Oversample = cfg.ValueKind == JsonValueKind.Object
+                    ? ConfigLoader.GetDouble(cfg, "oversample") ?? 1 : 1,
                 NumberOfPlayers = noOfPlayers,
                 MapConfig = mapConfig,
                 ExportPath = export,
@@ -496,6 +526,15 @@ internal static class RootCommandFactory
             Description = "Base URL of the Gimbur.Server (e.g. http://localhost:5123)",
             DefaultValueFactory = _ => "http://localhost:5123",
         };
+        var serverModelIdsOption = new Option<string[]?>("--server-model-ids")
+        {
+            Description = "Configured action-server model ID per AI (default for server-mcts-nn: default)",
+            AllowMultipleArgumentsPerToken = true,
+        };
+        var guidanceOption = new Option<string?>("--guidance-mode")
+        {
+            Description = "Neural MCTS guidance: combined, prior-only, or value-only",
+        };
 
         var command = new Command("benchmark", "Run AI-vs-AI games and compute win rates.")
         {
@@ -511,6 +550,8 @@ internal static class RootCommandFactory
             nnUrlsOption,
             playerLabelsOption,
             serverUrlOption,
+            serverModelIdsOption,
+            guidanceOption,
         };
 
         command.SetAction(parseResult =>
@@ -536,6 +577,8 @@ internal static class RootCommandFactory
             string[]? nnUrls = parseResult.GetValue(nnUrlsOption);
             string[]? playerLabels = parseResult.GetValue(playerLabelsOption);
             string serverUrl = parseResult.GetValue(serverUrlOption)!;
+            string[]? serverModelIds = parseResult.GetValue(serverModelIdsOption);
+            var guidanceMode = parseResult.GetValue(guidanceOption);
 
             // ── Apply config file defaults for benchmark ─────────────
             if (cfg.ValueKind == JsonValueKind.Object)
@@ -576,6 +619,10 @@ internal static class RootCommandFactory
                     playerLabels = ConfigLoader.GetStringArray(cfg, "playerLabels") ?? playerLabels;
                 if (!WasProvided(parseResult, "--server-url"))
                     serverUrl = ConfigLoader.GetString(cfg, "serverUrl") ?? serverUrl;
+                if (!WasProvided(parseResult, "--server-model-ids"))
+                    serverModelIds = ConfigLoader.GetStringArray(cfg, "serverModelIds") ?? serverModelIds;
+                if (!WasProvided(parseResult, "--guidance-mode"))
+                    guidanceMode = ConfigLoader.GetString(cfg, "guidanceMode") ?? guidanceMode;
                 if (!WasProvided(parseResult, "--verbosity", "-v") && !WasProvided(parseResult, "-q") && !WasProvided(parseResult, "--verbose"))
                     verbosity = ConfigLoader.GetString(cfg, "verbosity") ?? verbosity;
             }
@@ -587,7 +634,7 @@ internal static class RootCommandFactory
                 {
                     Console.Error.WriteLine(
                         $"Unknown AI '{aiNames[i]}'. Available: {string.Join(", ", Enum.GetValues<AiKind>().Select(AiKindNames.Format))}");
-                    return;
+                    return 2;
                 }
                 aiKinds[i] = kind;
             }
@@ -595,14 +642,24 @@ internal static class RootCommandFactory
             if (aiKinds.Length < 2)
             {
                 Console.Error.WriteLine("At least 2 AIs are required for a benchmark.");
-                return;
+                return 2;
+            }
+            if (!SearchGuidanceNames.TryParse(guidanceMode, out var guidance))
+            {
+                Console.Error.WriteLine($"Unsupported guidance mode '{guidanceMode}'.");
+                return 2;
             }
 
             var options = new BenchmarkOptions
             {
                 NumberOfGames = noOfGames,
                 Seed = seed,
+                Allocation = GameAllocation.Load(cfg),
                 MapConfig = mapConfig,
+                SeatSchedule = BenchmarkSchedule.Load(cfg),
+                EvidenceId = cfg.ValueKind == JsonValueKind.Object ? ConfigLoader.GetString(cfg, "evidenceId") : null,
+                ModelDigests = BenchmarkModelEvidence.Load(cfg),
+                Guidance = guidance,
                 Verbosity = verbosity ?? "normal",
                 Players = aiKinds,
                 OutputPath = output,
@@ -613,6 +670,7 @@ internal static class RootCommandFactory
                 NnUrls = nnUrls,
                 PlayerLabels = playerLabels,
                 ServerUrl = serverUrl,
+                ServerModelIds = serverModelIds,
                 Parallelism = parallelism,
                 ProgressInterval = progressInterval,
             };
@@ -621,15 +679,24 @@ internal static class RootCommandFactory
             {
                 BenchmarkRunner.ResolveNnUrls(options);
                 BenchmarkRunner.ResolvePlayerLabels(options);
+                BenchmarkRunner.ResolveServerModelIds(options);
             }
             catch (ArgumentException ex)
             {
                 Console.Error.WriteLine(ex.Message);
-                return;
+                return 2;
             }
 
             var runner = new BenchmarkRunner(options);
-            runner.Run();
+            try
+            {
+                return runner.Run();
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or HttpRequestException or OperationCanceledException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 2;
+            }
         });
 
         return command;

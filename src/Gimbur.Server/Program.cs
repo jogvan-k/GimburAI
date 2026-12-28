@@ -1,10 +1,43 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text.Json.Serialization;
 using Gimbur;
 using Gimbur.Rules;
 using Kjarni;
 using static Kjarni.MCTS.Algorithm;
 
 var builder = WebApplication.CreateBuilder(args);
+const int maxSearchTimeMs = 5_000;
+const int maxRolloutDepthLimit = 1_000;
+const int maxSimulationLimit = 10_000;
+var address = builder.Configuration["urls"] ?? "http://localhost:5123";
+if (!Uri.TryCreate(address, UriKind.Absolute, out var listenUri) || listenUri.Scheme != "http"
+    || !listenUri.IsLoopback || listenUri.AbsolutePath != "/" || !string.IsNullOrEmpty(listenUri.Query)
+    || !string.IsNullOrEmpty(listenUri.Fragment) || !string.IsNullOrEmpty(listenUri.UserInfo))
+    throw new InvalidOperationException("Gimbur.Server requires one loopback HTTP listen URL.");
+
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = 16 * 1024;
+    if (listenUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        options.ListenLocalhost(listenUri.Port);
+    else
+        options.Listen(IPAddress.Parse(listenUri.IdnHost.Trim('[', ']')), listenUri.Port);
+});
+
+var models = new Dictionary<string, string>(StringComparer.Ordinal);
+var verifiedModels = new ConcurrentDictionary<(string Url, BoardTopology Topology, int Seats), byte>();
+foreach (var model in builder.Configuration.GetSection("InferenceModels").GetChildren())
+{
+    if (models.Count >= 16 || !Uri.TryCreate(model.Value, UriKind.Absolute, out var modelUri)
+        || modelUri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(modelUri.UserInfo))
+        throw new InvalidOperationException($"Invalid inference model configuration for '{model.Key}'.");
+    models.Add(model.Key, modelUri.AbsoluteUri);
+}
+var maxSearches = Math.Clamp(Environment.ProcessorCount, 1, 4);
+using var admission = new SemaphoreSlim(maxSearches);
+long cancelledSearches = 0;
 
 // Disable default ASP.NET request logging for cleaner output.
 builder.Logging.ClearProviders();
@@ -12,18 +45,40 @@ builder.Logging.AddConsole();
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
 
 var app = builder.Build();
+app.Use(async (context, next) =>
+{
+    if (context.Connection.RemoteIpAddress is { } remote && IPAddress.IsLoopback(remote))
+        await next(context);
+    else
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+});
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
-
-app.MapPost("/choose-action", (ChooseActionRequest req) =>
+app.MapGet("/diagnostics", () => Results.Ok(new
 {
+    activeSearches = maxSearches - admission.CurrentCount,
+    cancelledSearches = Interlocked.Read(ref cancelledSearches),
+    priorOutstanding = PriorClientPool.Outstanding,
+    leafOutstanding = CatanStateLeafEvaluatorPool.Outstanding,
+}));
+
+app.MapPost("/choose-action", (ChooseActionRequest req, CancellationToken requestAborted) =>
+{
+    if (!string.Equals(req.RulesId, GameConfig.RulesId, StringComparison.Ordinal))
+        return Results.BadRequest(new { error = "Incompatible rules", expected = GameConfig.RulesId });
     // 1. Validate AI mode.
     var aiMode = req.AiMode?.ToLowerInvariant() ?? "mcts-ai";
     if (aiMode is not ("mcts-ai" or "mcts-nn-ai"))
         return Results.BadRequest(new { error = $"Unknown aiMode: '{req.AiMode}'. Supported: mcts-ai, mcts-nn-ai" });
 
-    if (aiMode == "mcts-nn-ai" && string.IsNullOrWhiteSpace(req.NnUrl))
-        return Results.BadRequest(new { error = "nnUrl is required when aiMode is 'mcts-nn-ai'" });
+    string? inferenceUrl = null;
+    if (aiMode == "mcts-nn-ai" && (req.ModelId is null || !models.TryGetValue(req.ModelId, out inferenceUrl)))
+        return Results.BadRequest(new { error = "mcts-nn-ai requires a configured modelId" });
+    if (aiMode == "mcts-ai" && req.ModelId is not null)
+        return Results.BadRequest(new { error = "modelId requires mcts-nn-ai" });
+    if (!SearchGuidanceNames.TryParse(req.GuidanceMode, out var guidance)
+        || req.GuidanceMode is not null && inferenceUrl is null)
+        return Results.BadRequest(new { error = "guidanceMode requires a supported neural guidance mode" });
 
     if (req.PriorMode is not null && !req.PriorMode.Equals("state", StringComparison.OrdinalIgnoreCase))
         return Results.BadRequest(new { error = $"Unknown priorMode: '{req.PriorMode}'. Supported: state" });
@@ -31,16 +86,30 @@ app.MapPost("/choose-action", (ChooseActionRequest req) =>
     // 2. Select config preset.
     var config = (req.Config?.ToLowerInvariant()) switch
     {
-        "mini" => GameConfig.Mini,
-        "small" => GameConfig.Small,
-        _ => GameConfig.Standard,
+        "mini" or "m" => GameConfig.Mini,
+        "small" or "sm" => GameConfig.Small,
+        "standard" or "s" or null => GameConfig.Standard,
+        _ => null,
     };
+    if (config is null || req.PlayerCount < config.MinPlayers || req.PlayerCount > config.MaxPlayers)
+        return Results.BadRequest(new { error = "Unsupported map or seat count" });
+
+    var searchTimeMs = req.SearchTimeMs ?? 1000;
+    var maxRolloutDepth = req.MaxRolloutDepth ?? 500;
+    var maxSimulations = req.MaxSimulations ?? maxSimulationLimit;
+    if (searchTimeMs is < 1 or > maxSearchTimeMs || maxRolloutDepth is < 0 or > maxRolloutDepthLimit
+        || maxSimulations is < 1 or > maxSimulationLimit)
+        return Results.BadRequest(new { error = "Invalid search budget" });
+    if (requestAborted.IsCancellationRequested)
+        return Results.StatusCode(StatusCodes.Status408RequestTimeout);
 
     // 3. Deserialize the game state.
     CatanState state;
     try
     {
         state = CatanState.DeserializeHumanReadable(config, req.PlayerCount, req.State);
+        if (!state.HasConservedResourceSupply())
+            return Results.BadRequest(new { error = "Player hands exceed the preset resource supply" });
     }
     catch (Exception ex)
     {
@@ -82,31 +151,43 @@ app.MapPost("/choose-action", (ChooseActionRequest req) =>
     }
 
     // 6. Configure MCTS with optional NN prior client.
-    var searchTimeMs = req.SearchTimeMs ?? 1000;
-    var maxRolloutDepth = req.MaxRolloutDepth ?? 500;
-
-    PriorClient? priorClient = null;
-    if (aiMode == "mcts-nn-ai")
+    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+    deadline.CancelAfter(searchTimeMs + 1_000);
+    if (inferenceUrl is not null)
     {
-        // Use a process-wide pool so the background poll thread stays warm
-        // across HTTP requests; per-request PriorClients were being created
-        // and disposed before any prior responses could be collected, leaving
-        // server-mcts-nn effectively running without NN guidance.
-        priorClient = PriorClientPool.Get(req.NnUrl!);
+        var key = (inferenceUrl, config.Map.Topology, req.PlayerCount);
+        if (!verifiedModels.ContainsKey(key))
+        {
+            using var peer = new NnClient(inferenceUrl);
+            try
+            {
+                peer.EnsureCompatibleModelAsync(config.Map.Topology, req.PlayerCount, deadline.Token)
+                    .GetAwaiter().GetResult();
+                verifiedModels.TryAdd(key, 0);
+            }
+            catch (InvalidDataException ex)
+            {
+                return Results.Conflict(new { error = ex.Message });
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException
+                or System.Text.Json.JsonException)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+        }
     }
-
-    try
+    var priorClient = inferenceUrl is null || guidance == SearchGuidance.ValueOnly
+        ? null : PriorClientPool.Get(inferenceUrl, includeValues: false);
     {
         var mctsConfig = new MCTSConfig(
             searchTime.NewMilliSeconds(searchTimeMs),
-            maxSimulations: int.MaxValue,
+            maxSimulations: maxSimulations,
             maxRolloutDepth: maxRolloutDepth,
             explorationConstant: Math.Sqrt(2.0),
             actionRolloutLimit: int.MaxValue,
             priorClient: priorClient,
-            leafEvaluator: aiMode == "mcts-nn-ai"
-                ? CatanStateLeafEvaluatorPool.Get(req.NnUrl!)
-                : null,
+            leafEvaluator: inferenceUrl is null || guidance == SearchGuidance.PriorOnly
+                ? null : CatanStateLeafEvaluatorPool.Get(inferenceUrl),
             leafBoundary: null,
             maxTreeDepth: int.MaxValue,
             maxPendingEvaluations: 32,
@@ -116,12 +197,21 @@ app.MapPost("/choose-action", (ChooseActionRequest req) =>
             rootDirichletEpsilon: 0.0,
             explorationRandom: null);
 
-        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(mctsConfig);
+        var searchRandom = req.SearchSeed is int seed ? new Random(seed) : Random.Shared;
+        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(mctsConfig, searchRandom);
         var mctsRoot = new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
 
         var sw = Stopwatch.StartNew();
-        mcts.RunSimulation(mctsRoot);
+        mcts.RunSimulation(mctsRoot, deadline.Token);
         sw.Stop();
+        if (deadline.IsCancellationRequested)
+        {
+            Interlocked.Increment(ref cancelledSearches);
+            var diagnostics = mcts.LatestLogInfo();
+            app.Logger.LogWarning("Search cancelled after {Elapsed} ms with {LeafCancelled} leaf cancellations",
+                sw.ElapsedMilliseconds, diagnostics.leafEvaluationsCancelled);
+            return Results.StatusCode(StatusCodes.Status408RequestTimeout);
+        }
 
         // 7. Extract best action.
         var bestPath = extractBestPath(mctsRoot);
@@ -186,14 +276,21 @@ app.MapPost("/choose-action", (ChooseActionRequest req) =>
                 : null,
             LeafEvaluationBatches = logInfo.leafEvaluationBatches,
             LeafEvaluationStates = logInfo.leafEvaluationStates,
+            EvaluationFailures = logInfo.leafEvaluationFallbacks + logInfo.leafEvaluationTimeouts
+                + logInfo.leafEvaluationsInvalid + logInfo.leafEvaluationsCancelled
+                + (logInfo.priorNodesRequested > 0 && mctsRoot.Priors is null ? 1 : 0),
             AllActions = allActions,
         });
     }
-    finally
+}).AddEndpointFilter(async (context, next) =>
+{
+    if (!admission.Wait(0))
+        return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+    try
     {
-        // Pooled PriorClients are owned by PriorClientPool and must NOT be
-        // disposed here.
+        return await next(context);
     }
+    finally { admission.Release(); }
 });
 
 app.Run();
@@ -224,13 +321,17 @@ static string ActionName(byte tag) => tag switch
     10 => "PlayYearOfPlenty",
     11 => "EndTurn",
     12 => "ChooseRobberVictim",
+    DiscardResourceAction.Tag => "DiscardResource",
     _ => $"Unknown({tag})",
 };
 
 // --- Request/Response types ---
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 record ChooseActionRequest
 {
+    public string? RulesId { get; init; }
+    public string? GuidanceMode { get; init; }
     /// <summary>
     /// AI mode: "mcts-ai" (pure MCTS, default) or "mcts-nn-ai" (MCTS with NN prior guidance).
     /// </summary>
@@ -252,11 +353,15 @@ record ChooseActionRequest
 
     /// <summary>Maximum rollout depth (default: 500).</summary>
     public int? MaxRolloutDepth { get; init; }
+    public int? MaxSimulations { get; init; }
+
+    /// <summary>Seed for speculative search; the caller samples the actual move outcome.</summary>
+    public int? SearchSeed { get; init; }
 
     /// <summary>
-    /// URL of the Python NN inference server. Required when aiMode is "mcts-nn-ai".
+    /// Configured inference model identifier, required for mcts-nn-ai.
     /// </summary>
-    public string? NnUrl { get; init; }
+    public string? ModelId { get; init; }
 
     /// <summary>Optional compatibility field. Only "state" is supported.</summary>
     public string? PriorMode { get; init; }
@@ -281,6 +386,7 @@ record ChooseActionResponse
     public Dictionary<int, int>? PriorModelInvocationsPerDepth { get; init; }
     public int LeafEvaluationBatches { get; init; }
     public int LeafEvaluationStates { get; init; }
+    public int EvaluationFailures { get; init; }
     public required List<ActionInfo> AllActions { get; init; }
 }
 

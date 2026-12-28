@@ -28,7 +28,7 @@ internal sealed class PriorClientBatchingTests
         {
             Assert.That(handler.EnqueueRequests, Is.LessThan(20));
             Assert.That(
-                handler.QueuedIds.Select(long.Parse).Order(),
+                handler.QueuedIds.Select(id => long.Parse(id.Split(':')[0])).Order(),
                 Is.EqualTo(Enumerable.Range(1, 20).Select(i => (long)i)));
         });
     }

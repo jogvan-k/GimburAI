@@ -18,30 +18,34 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import heapq
 import json
 import logging
+import re
 import threading
 import time
+from collections import deque
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Annotated, BinaryIO, Generic, TypeVar
 
 import torch
 import torch.nn.functional as F
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-from .game_config import CONFIGS_BY_NAME, GameConfig
+from .game_config import CONFIGS_BY_NAME, POLICY_SCHEMA, RULES_ID, STATE_SCHEMA, GameConfig
 from .state_tokenizer import StateTokenizer
 from .transformer_model import MODEL_CONFIGS_BY_NAME, GimburTransformer
 
 logger = logging.getLogger(__name__)
 
 
-def _load_checkpoint(path: Path, device: torch.device) -> dict:
+def _load_checkpoint(path: Path | BinaryIO, device: torch.device) -> dict:
     """Load a checkpoint for the current architecture or reject it."""
     raw = torch.load(path, map_location=device, weights_only=False)
     if (
@@ -110,7 +114,7 @@ class PredictPlayerResponse(BaseModel):
 class PriorRequest(BaseModel):
     """A single prior request for one tree node."""
 
-    id: str
+    id: str = Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")
     """Opaque ID to correlate response back to the MCTSState."""
 
     parent_state: str
@@ -164,8 +168,8 @@ def _legal_policy_softmax(logits: torch.Tensor, legal_indices: list[int]) -> tor
 class LeafRequest(BaseModel):
     """One value request; all states are evaluated in one model batch."""
 
-    id: str
-    states: list[str]
+    id: str = Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")
+    states: list[str] = Field(max_length=64)
     priority: int
 
     _queued_at_ns: int = PrivateAttr(default=0)
@@ -185,7 +189,7 @@ class LeafCollectResponse(BaseModel):
 
 
 class LeafCancelRequest(BaseModel):
-    ids: list[str]
+    ids: list[Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")]]
 
 
 class LeafCancelResponse(BaseModel):
@@ -197,139 +201,141 @@ class LeafCancelResponse(BaseModel):
 
 _PRIOR_QUEUE_CAPACITY = 16384 # 4096
 
-T = TypeVar("T")
+T = TypeVar("T", bound=PriorRequest | LeafRequest)
 
 
 class PriorQueue(Generic[T]):
-    """Thread-safe priority queue for prior requests, with bounded capacity.
+    """Prioritize by depth and bound the combined queue, active work, and mailbox."""
 
-    Requests are ordered by priority (depth from root, lower = higher
-    priority).  When the queue is full, a new request with lower priority
-    than the worst queued item is silently dropped; one with higher
-    priority evicts the lowest-priority entry.
-
-    Generic over request types with ``id`` and ``priority`` attributes.
-    """
-
-    def __init__(self, capacity: int = _PRIOR_QUEUE_CAPACITY) -> None:
+    def __init__(self, capacity: int = _PRIOR_QUEUE_CAPACITY, timeout_ms: int = 5_000) -> None:
         self._capacity = capacity
+        self._timeout_ns = timeout_ms * 1_000_000
         self._lock = threading.Lock()
         # Min-heap of (priority, sequence_no, request).
         # sequence_no breaks ties to maintain FIFO within the same priority.
         self._heap: list[tuple[int, int, T]] = []
         self._seq = 0
         # Completed results waiting to be collected.
-        self._results: list[PriorResponseItem] = []
+        self._results: dict[str, PriorResponseItem | LeafResponseItem] = {}
+        self._deadlines: dict[str, int] = {}
         self._in_flight: set[str] = set()
         self._cancelled: set[str] = set()
+        self._rejected_count = 0
+        self._cancelled_count = 0
+        self._expired_count = 0
+        self._failed_count = 0
 
     def enqueue(self, req: T) -> bool:
-        """Add a request.  Returns True if accepted, False if dropped."""
-        accepted, _ = self.enqueue_with_evicted(req)
-        return accepted
-
-    def enqueue_with_evicted(self, req: T) -> tuple[bool, T | None]:
-        """Add a request and return any lower-priority request it evicted."""
-        priority: int = req.priority  # type: ignore[union-attr]
-        req._queued_at_ns = time.perf_counter_ns()  # type: ignore[union-attr]
+        """Reject duplicates and excess work without evicting accepted requests."""
         with self._lock:
-            if len(self._heap) < self._capacity:
-                heapq.heappush(self._heap, (priority, self._seq, req))
-                self._seq += 1
-                return True, None
-            # Queue full — check if the new request is higher priority
-            # than the worst (highest priority value) in the heap.
-            # Since this is a min-heap, the worst is *not* at index 0.
-            # We maintain a min-heap by priority, so the *largest* priority
-            # is the one we'd want to evict.  Using max() is O(n) but
-            # the queue is bounded so this is fine.
-            worst_priority = max(item[0] for item in self._heap)
-            if priority < worst_priority:
-                # Evict the worst entry.
-                # Find and remove the worst (largest priority, latest seq).
-                worst_idx = max(
-                    range(len(self._heap)),
-                    key=lambda i: (self._heap[i][0], self._heap[i][1]),
-                )
-                evicted = self._heap[worst_idx][2]
-                self._heap[worst_idx] = self._heap[-1]
-                self._heap.pop()
-                heapq.heapify(self._heap)
-                heapq.heappush(self._heap, (priority, self._seq, req))
-                self._seq += 1
-                return True, evicted
-            # New request is lower priority — drop it.
-            return False, None
-
-    def enqueue_without_eviction(self, req: T) -> bool:
-        """Add a request only when capacity is available."""
-        priority: int = req.priority  # type: ignore[union-attr]
-        req._queued_at_ns = time.perf_counter_ns()  # type: ignore[union-attr]
-        with self._lock:
-            if len(self._heap) >= self._capacity:
+            now = time.perf_counter_ns()
+            self._expire(now)
+            if (len(self._deadlines) + len(self._cancelled) >= self._capacity
+                or req.id in self._deadlines or req.id in self._in_flight):
+                self._rejected_count += 1
                 return False
-            heapq.heappush(self._heap, (priority, self._seq, req))
+            req._queued_at_ns = now
+            self._deadlines[req.id] = now + self._timeout_ns
+            heapq.heappush(self._heap, (req.priority, self._seq, req))
             self._seq += 1
             return True
 
     def dequeue_batch(self, batch_size: int) -> list[T]:
         """Remove and return up to *batch_size* highest-priority requests."""
         with self._lock:
+            self._expire(time.perf_counter_ns())
             batch: list[T] = []
             for _ in range(min(batch_size, len(self._heap))):
                 _, _, req = heapq.heappop(self._heap)
                 batch.append(req)
-                self._in_flight.add(req.id)  # type: ignore[union-attr]
+                self._in_flight.add(req.id)
             return batch
 
-    def add_results(self, results: list[PriorResponseItem]) -> None:
+    def add_results(self, results: list[PriorResponseItem] | list[LeafResponseItem]) -> None:
         """Add completed inference results to the collection buffer."""
         with self._lock:
+            self._expire(time.perf_counter_ns())
             for result in results:
                 self._in_flight.discard(result.id)
                 if result.id in self._cancelled:
                     self._cancelled.remove(result.id)
-                else:
-                    self._results.append(result)
+                elif result.id in self._deadlines:
+                    payload = (
+                        result.priors if isinstance(result, PriorResponseItem) else result.values
+                    )
+                    if not payload:
+                        self._failed_count += 1
+                    self._results[result.id] = result
 
     def cancel(self, ids: set[str]) -> tuple[int, int]:
         """Remove queued/completed IDs and suppress results already in flight."""
         with self._lock:
-            queued_before = len(self._heap)
-            self._heap = [
-                item
-                for item in self._heap
-                if item[2].id not in ids  # type: ignore[union-attr]
-            ]
-            removed_queued = queued_before - len(self._heap)
-            if removed_queued:
-                heapq.heapify(self._heap)
+            owned = ids & self._deadlines.keys()
+            self._cancelled_count += len(owned)
+            return self._remove(owned)
 
-            results_before = len(self._results)
-            self._results = [result for result in self._results if result.id not in ids]
-            removed_results = results_before - len(self._results)
-            self._cancelled.update(ids & self._in_flight)
-            return removed_queued, removed_results
+    def _remove(self, ids: set[str]) -> tuple[int, int]:
+        if not ids:
+            return 0, 0
+        queued_before = len(self._heap)
+        self._heap = [item for item in self._heap if item[2].id not in ids]
+        removed_queued = queued_before - len(self._heap)
+        if removed_queued:
+            heapq.heapify(self._heap)
+        removed_results = sum(self._results.pop(id, None) is not None for id in ids)
+        for id in ids:
+            self._deadlines.pop(id, None)
+        self._cancelled.update(ids & self._in_flight)
+        return removed_queued, removed_results
 
-    def collect_results(self) -> list[PriorResponseItem]:
-        """Drain and return all completed results."""
+    def _expire(self, now: int) -> None:
+        expired: set[str] = set()
+        for request_id, deadline in self._deadlines.items():
+            if deadline > now:
+                break
+            expired.add(request_id)
+        self._expired_count += len(expired)
+        self._remove(expired)
+
+    def collect_results(self, scope: str = "") -> list[PriorResponseItem | LeafResponseItem]:
+        """Drain completed results owned by one client, returning their original IDs."""
         with self._lock:
-            results = self._results
-            self._results = []
-            return results
+            self._expire(time.perf_counter_ns())
+            ids = [request_id for request_id in self._results if _in_scope(request_id, scope)]
+            for request_id in ids:
+                self._deadlines.pop(request_id)
+            return [self._results.pop(id).model_copy(update={"id": id[len(scope):]}) for id in ids]
 
-    def flush(self) -> None:
-        """Clear the queue and all pending results."""
+    def flush(self, scope: str) -> None:
+        """Clear only work owned by the calling client."""
         with self._lock:
-            self._heap.clear()
-            self._results.clear()
-            self._in_flight.clear()
-            self._cancelled.clear()
-            self._seq = 0
+            ids = {id for id in self._deadlines if _in_scope(id, scope)}
+            self._cancelled_count += len(ids)
+            self._remove(ids)
 
     def pending_count(self) -> int:
         with self._lock:
-            return len(self._heap)
+            self._expire(time.perf_counter_ns())
+            return len(self._deadlines) + len(self._cancelled)
+
+    def diagnostics(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "rejected": self._rejected_count,
+                "cancelled": self._cancelled_count,
+                "expired": self._expired_count,
+                "failed": self._failed_count,
+            }
+
+
+def _in_scope(request_id: str, scope: str) -> bool:
+    return request_id.startswith(scope) if scope else "\x00" not in request_id
+
+
+def _request_latencies(requests: Iterable[PriorRequest | LeafRequest]) -> list[float]:
+    finished = time.perf_counter_ns()
+    return [(finished - request._queued_at_ns) / 1_000_000
+            for request in requests if request._queued_at_ns]
 
 
 class InferenceDiagnostics:
@@ -341,6 +347,7 @@ class InferenceDiagnostics:
         self.tokenize_ms = 0.0
         self.transfer_ms = 0.0
         self.forward_ms = 0.0
+        self._request_latencies: deque[float] = deque(maxlen=8192)
 
     def record(
         self,
@@ -350,6 +357,7 @@ class InferenceDiagnostics:
         tokenize_ms: float,
         transfer_ms: float,
         forward_ms: float,
+        request_latencies_ms: Iterable[float] = (),
     ) -> None:
         with self._lock:
             self.batches += 1
@@ -358,11 +366,14 @@ class InferenceDiagnostics:
             self.tokenize_ms += tokenize_ms
             self.transfer_ms += transfer_ms
             self.forward_ms += forward_ms
+            self._request_latencies.extend(request_latencies_ms)
 
     def snapshot(self) -> dict[str, float | int]:
         with self._lock:
             batches = self.batches
             states = self.states
+            latencies = sorted(self._request_latencies)
+            p95 = latencies[(95 * len(latencies) + 99) // 100 - 1] if latencies else 0.0
             return {
                 "batches": batches,
                 "states": states,
@@ -371,6 +382,8 @@ class InferenceDiagnostics:
                 "average_tokenize_ms": self.tokenize_ms / batches if batches else 0.0,
                 "average_transfer_ms": self.transfer_ms / batches if batches else 0.0,
                 "average_forward_ms": self.forward_ms / batches if batches else 0.0,
+                "p95_request_latency_ms": p95,
+                "request_latency_samples": len(latencies),
                 "total_queue_wait_ms": self.queue_wait_ms,
                 "total_tokenize_ms": self.tokenize_ms,
                 "total_transfer_ms": self.transfer_ms,
@@ -503,6 +516,7 @@ def create_app(
     state_device: torch.device,
     state_game_cfg: GameConfig,
     batch_window_ms: float = 0.0,
+    model_identity: dict[str, str | int] | None = None,
 ) -> FastAPI:
     """Build the full-state inference application."""
 
@@ -520,10 +534,38 @@ def create_app(
     leaf_queue: PriorQueue[LeafRequest] = PriorQueue()
     prior_diagnostics = InferenceDiagnostics()
     leaf_diagnostics = InferenceDiagnostics()
+    leaf_admission = asyncio.Semaphore(2)
     if batch_window_ms < 0:
         raise ValueError("batch_window_ms must be non-negative")
 
     if state_model is not None:
+
+        def canonical_inputs(states: list[str]) -> tuple[torch.Tensor, list[int]]:
+            canonical = [tokenizer.canonicalize_with_actor(state) for state in states]
+            tokens = tokenizer.tokenize_batch([state for state, _ in canonical]).to(state_device)
+            return tokens, [actor for _, actor in canonical]
+
+        def client_scope(client_id: str | None) -> str:
+            if client_id is None:
+                return ""
+            if re.fullmatch(r"[a-f0-9]{32}", client_id) is None:
+                raise HTTPException(status_code=400, detail="invalid client_id")
+            return client_id + "\x00"
+
+        def enqueue_response(queue: PriorQueue[T], requests: list[T], scope: str) -> JSONResponse:
+            accepted: list[str] = []
+            dropped: list[str] = []
+            for request in requests:
+                item = request.model_copy(update={"id": scope + request.id})
+                target = accepted if queue.enqueue(item) else dropped
+                target.append(request.id)
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "accepted": len(accepted), "dropped": len(dropped),
+                    "accepted_ids": accepted, "dropped_ids": dropped,
+                },
+            )
 
         def _infer_prior_batch(batch: list[PriorRequest]) -> list[PriorResponseItem]:
             """Return complete parent-state policies and canonical values."""
@@ -536,6 +578,11 @@ def create_app(
             tokens: list[torch.Tensor] = []
             for index, req in enumerate(batch):
                 try:
+                    legal = req.legal_policy_indices
+                    if not legal or min(legal) < 0 or max(legal) >= state_game_cfg.policy_size:
+                        raise ValueError("invalid legal policy indices")
+                    if len(set(legal)) != len(legal):
+                        raise ValueError("duplicate legal policy index")
                     tokens.append(tokenizer.tokenize(tokenizer.canonicalize(req.parent_state)))
                     valid.append((index, req))
                 except (KeyError, ValueError):
@@ -578,6 +625,7 @@ def create_app(
                 tokenize_ms=(tokenized_ns - started_ns) / 1_000_000,
                 transfer_ms=transfer_ms,
                 forward_ms=forward_ms,
+                request_latencies_ms=_request_latencies(batch),
             )
 
             return [result for result in results if result is not None]
@@ -590,7 +638,11 @@ def create_app(
                 if batch:
                     # Run inference in a thread pool to avoid blocking the event loop.
                     loop = asyncio.get_running_loop()
-                    results = await loop.run_in_executor(None, _infer_prior_batch, batch)
+                    try:
+                        results = await loop.run_in_executor(None, _infer_prior_batch, batch)
+                    except Exception:
+                        logger.exception("Prior inference batch failed")
+                        results = [PriorResponseItem(id=item.id, priors=[]) for item in batch]
                     prior_queue.add_results(results)
                 else:
                     # No work — sleep briefly to avoid busy-waiting.
@@ -604,6 +656,7 @@ def create_app(
             queue_wait_ms = sum(
                 max(0, started_ns - request._queued_at_ns) / 1_000_000
                 for request in batch
+                if request._queued_at_ns
                 for _ in request.states
             )
             valid: list[tuple[int, LeafRequest]] = []
@@ -634,6 +687,7 @@ def create_app(
                     tokenize_ms=(tokenized_ns - started_ns) / 1_000_000,
                     transfer_ms=0.0,
                     forward_ms=0.0,
+                    request_latencies_ms=_request_latencies(batch),
                 )
                 return [result for result in results if result is not None]
             transfer_start = time.perf_counter_ns()
@@ -664,6 +718,7 @@ def create_app(
                 tokenize_ms=(tokenized_ns - started_ns) / 1_000_000,
                 transfer_ms=transfer_ms,
                 forward_ms=forward_ms,
+                request_latencies_ms=_request_latencies(batch),
             )
             return [result for result in results if result is not None]
 
@@ -672,8 +727,12 @@ def create_app(
                 batch = await _dequeue_with_window(leaf_queue, 32, batch_window_ms)
                 if batch:
                     loop = asyncio.get_running_loop()
-                    results = await loop.run_in_executor(None, _infer_leaf_batch, batch)
-                    leaf_queue.add_results(results)  # type: ignore[arg-type]
+                    try:
+                        results = await loop.run_in_executor(None, _infer_leaf_batch, batch)
+                    except Exception:
+                        logger.exception("Queued leaf inference batch failed")
+                        results = [LeafResponseItem(id=item.id, values=[]) for item in batch]
+                    leaf_queue.add_results(results)
                 else:
                     await asyncio.sleep(0.005)
 
@@ -689,9 +748,13 @@ def create_app(
             task = asyncio.create_task(coro_fn())
             tasks.add(task)
             task.add_done_callback(tasks.discard)
-        yield
-        for task in tasks:
-            task.cancel()
+        try:
+            yield
+        finally:
+            active = list(tasks)
+            for task in active:
+                task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
 
     app = FastAPI(title="GimburNet Inference", lifespan=lifespan)
 
@@ -705,8 +768,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail="states list must not be empty")
 
             try:
-                canonical = [tokenizer.canonicalize(state) for state in request.states]
-                token_ids = tokenizer.tokenize_batch(canonical).to(state_device)
+                token_ids, _ = canonical_inputs(request.states)
             except (KeyError, ValueError) as exc:
                 logger.error(
                     "Tokenization failed in /state/predict: %s\n  First state (truncated): %.200s",
@@ -752,7 +814,7 @@ def create_app(
                     not 1 <= player <= state_game_cfg.player_count for player in request.players
                 ):
                     raise ValueError("player is outside the configured player range")
-                token_ids = tokenizer.tokenize_batch(request.states).to(state_device)
+                token_ids, actors = canonical_inputs(request.states)
             except (KeyError, ValueError) as exc:
                 logger.error(
                     "Tokenization failed in /state/predict-player: %s\n"
@@ -765,79 +827,89 @@ def create_app(
 
             with torch.no_grad():
                 output = state_model(token_ids)
-                probs = F.softmax(_extract_logits(output).float(), dim=-1)
+                probs = F.softmax(_extract_logits(output).float(), dim=-1).cpu()
 
-            win_probs = [float(probs[i, player - 1]) for i, player in enumerate(request.players)]
+            win_probs = [
+                float(probs[i, (player - actor) % state_game_cfg.player_count])
+                for i, (player, actor) in enumerate(zip(request.players, actors, strict=True))
+            ]
             return PredictPlayerResponse(win_probabilities=win_probs)
 
         # ── Prior endpoints ───────────────────────────────────────────────────
 
         @app.post("/state/prior-enqueue", status_code=202)
-        async def prior_enqueue(request: PriorEnqueueRequest) -> JSONResponse:
+        async def prior_enqueue(
+            request: PriorEnqueueRequest, client_id: str | None = None
+        ) -> JSONResponse:
             """Accept a batch of prior requests into the priority queue."""
-            accepted = 0
-            dropped = 0
-            for req in request.requests:
-                if prior_queue.enqueue(req):
-                    accepted += 1
-                else:
-                    dropped += 1
-            return JSONResponse(
-                status_code=202,
-                content={"accepted": accepted, "dropped": dropped},
-            )
+            return enqueue_response(prior_queue, request.requests, client_scope(client_id))
 
         @app.post("/state/prior-collect", response_model=PriorCollectResponse)
-        async def prior_collect() -> PriorCollectResponse:
-            """Return all completed prior inference results."""
-            results = prior_queue.collect_results()
+        async def prior_collect(client_id: str | None = None) -> PriorCollectResponse:
+            """Return completed priors for this client only."""
+            results = prior_queue.collect_results(client_scope(client_id))
             return PriorCollectResponse(responses=results)
 
         @app.post("/state/leaf-enqueue", status_code=202)
-        async def leaf_enqueue(request: LeafEnqueueRequest) -> JSONResponse:
-            accepted_ids: list[str] = []
-            dropped_ids: list[str] = []
-            for item in request.requests:
-                target = accepted_ids if leaf_queue.enqueue_without_eviction(item) else dropped_ids
-                target.append(item.id)
-            return JSONResponse(
-                status_code=202,
-                content={
-                    "accepted": len(accepted_ids),
-                    "dropped": len(dropped_ids),
-                    "accepted_ids": accepted_ids,
-                    "dropped_ids": dropped_ids,
-                },
-            )
+        async def leaf_enqueue(
+            request: LeafEnqueueRequest, client_id: str | None = None
+        ) -> JSONResponse:
+            return enqueue_response(leaf_queue, request.requests, client_scope(client_id))
 
         @app.post("/state/leaf-predict", response_model=LeafCollectResponse)
         async def leaf_predict(request: LeafEnqueueRequest) -> LeafCollectResponse:
             """Evaluate all requested leaves in one flattened model batch."""
+            if leaf_admission.locked():
+                raise HTTPException(status_code=429, detail="leaf inference at capacity")
+            if sum(len(item.states) for item in request.requests) > 1024:
+                raise HTTPException(status_code=413, detail="too many leaf states in one request")
+            submitted_ns = time.perf_counter_ns()
+            for item in request.requests:
+                item._queued_at_ns = submitted_ns
             loop = asyncio.get_running_loop()
-            responses = await loop.run_in_executor(None, _infer_leaf_batch, request.requests)
+            async with leaf_admission:
+                responses = await loop.run_in_executor(None, _infer_leaf_batch, request.requests)
             return LeafCollectResponse(responses=responses)
 
         @app.post("/state/leaf-collect", response_model=LeafCollectResponse)
-        async def leaf_collect() -> LeafCollectResponse:
-            return LeafCollectResponse(responses=leaf_queue.collect_results())  # type: ignore[arg-type]
+        async def leaf_collect(client_id: str | None = None) -> LeafCollectResponse:
+            results = leaf_queue.collect_results(client_scope(client_id))
+            return LeafCollectResponse(responses=results)
+
+        @app.post("/state/prior-cancel", response_model=LeafCancelResponse)
+        async def prior_cancel(
+            request: LeafCancelRequest, client_id: str | None = None
+        ) -> LeafCancelResponse:
+            scope = client_scope(client_id)
+            removed_queued, removed_results = prior_queue.cancel({scope + id for id in request.ids})
+            return LeafCancelResponse(
+                removed_queued=removed_queued, removed_results=removed_results
+            )
 
         @app.post("/state/leaf-cancel", response_model=LeafCancelResponse)
-        async def leaf_cancel(request: LeafCancelRequest) -> LeafCancelResponse:
-            removed_queued, removed_results = leaf_queue.cancel(set(request.ids))
+        async def leaf_cancel(
+            request: LeafCancelRequest, client_id: str | None = None
+        ) -> LeafCancelResponse:
+            scope = client_scope(client_id)
+            removed_queued, removed_results = leaf_queue.cancel({scope + id for id in request.ids})
             return LeafCancelResponse(
                 removed_queued=removed_queued,
                 removed_results=removed_results,
             )
 
         @app.post("/state/prior-flush")
-        async def prior_flush() -> dict[str, str]:
-            """Clear the priority queue and discard pending results."""
-            prior_queue.flush()
+        async def prior_flush(client_id: str | None = None) -> dict[str, str]:
+            """Discard the calling client's queued work and pending results."""
+            prior_queue.flush(client_scope(client_id))
             return {"status": "flushed"}
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/metadata")
+    async def metadata() -> dict[str, str | int]:
+        return model_identity or {}
 
     @app.get("/diagnostics")
     async def diagnostics() -> dict[str, object]:
@@ -847,6 +919,8 @@ def create_app(
             "queues": {
                 "prior_pending": prior_queue.pending_count(),
                 "leaf_pending": leaf_queue.pending_count(),
+                "prior": prior_queue.diagnostics(),
+                "leaf": leaf_queue.diagnostics(),
             },
         }
 
@@ -886,10 +960,15 @@ def main() -> None:
     state_game_cfg = CONFIGS_BY_NAME[args.game_config]
     state_model_cfg = MODEL_CONFIGS_BY_NAME[args.model_config]
     try:
-        state_ckpt = _load_checkpoint(args.model, device)
+        with args.model.open("rb") as checkpoint:
+            digest = hashlib.file_digest(checkpoint, "sha256").hexdigest()
+            checkpoint.seek(0)
+            state_ckpt = _load_checkpoint(checkpoint, device)
     except ValueError as exc:
         raise SystemExit(f"Error: {exc}") from exc
     precision = _checkpoint_precision(state_ckpt)
+    if state_ckpt.get("rules_id") != RULES_ID:
+        raise SystemExit(f"Error: checkpoint rules do not match {RULES_ID}.")
     if precision == "fp16" and device.type != "cuda":
         raise SystemExit("Error: FP16 inference checkpoints require CUDA.")
     if state_ckpt.get("game_config") not in (None, args.game_config):
@@ -924,6 +1003,19 @@ def main() -> None:
         state_device=device,
         state_game_cfg=state_game_cfg,
         batch_window_ms=args.batch_window_ms,
+        model_identity={
+            "checkpoint_sha256": digest,
+            "checkpoint_version": state_ckpt["checkpoint_version"],
+            "rules_id": RULES_ID,
+            "state_schema": STATE_SCHEMA,
+            "policy_schema": POLICY_SCHEMA,
+            "state_token_size": state_game_cfg.state_token_size,
+            "policy_size": state_game_cfg.policy_size,
+            "architecture": state_ckpt["architecture"],
+            "game_config": args.game_config,
+            "model_config": args.model_config,
+            "precision": precision,
+        },
     )
     try:
         import uvicorn

@@ -16,17 +16,16 @@ internal sealed class NnValuePlayer : IBenchmarkPlayer, INnStatsProvider
     public int TotalNnRequests { get; private set; }
     public int TotalNnStatesEvaluated { get; private set; }
 
-    public CatanState? Act(CatanState state, Random rng)
+    public CatanState? Act(CatanState state, CatanGameRandom rng)
     {
         var coreActions = state.Actions();
         if (coreActions.Length == 0)
             return null;
         if (coreActions.Length == 1)
-            return (CatanState)Unwrap(coreActions[0]).DoCoreAction();
+            return Unwrap(coreActions[0]).Sample(rng.Environment);
 
         var actingPlayer = state.CurrentPlayer;
         var states = new List<CatanState>();
-        var actionOutcomes = new List<(int Weight, CatanState State)[]>(coreActions.Length);
         var descriptors = new List<ActionDescriptor>(coreActions.Length);
         for (var actionIndex = 0; actionIndex < coreActions.Length; actionIndex++)
         {
@@ -34,8 +33,6 @@ internal sealed class NnValuePlayer : IBenchmarkPlayer, INnStatsProvider
             var outcomes = action is CatanStochasticAction stochastic
                 ? stochastic.Outcomes()
                 : [Tuple.Create(1, action.DoCoreAction())];
-            actionOutcomes.Add(outcomes.Select(outcome => (
-                outcome.Item1, (CatanState)outcome.Item2)).ToArray());
             var entries = new OutcomeDescriptor[outcomes.Length];
             for (var outcomeIndex = 0; outcomeIndex < outcomes.Length; outcomeIndex++)
             {
@@ -97,17 +94,8 @@ internal sealed class NnValuePlayer : IBenchmarkPlayer, INnStatsProvider
             }
         }
 
-        var bestAction = bestActions[rng.Next(bestActions.Count)];
-        var outcomesToSample = actionOutcomes[bestAction];
-        var roll = rng.Next(outcomesToSample.Sum(outcome => outcome.Weight));
-        var cumulative = 0;
-        foreach (var outcome in outcomesToSample)
-        {
-            cumulative += outcome.Weight;
-            if (roll < cumulative)
-                return outcome.State;
-        }
-        return outcomesToSample[^1].State;
+        var bestAction = bestActions[rng.Exploration.Next(bestActions.Count)];
+        return Unwrap(coreActions[bestAction]).Sample(rng.Environment);
     }
 
     internal static int CanonicalPlayerSlot(int absolutePlayer, int successorPlayer, int playerCount) =>

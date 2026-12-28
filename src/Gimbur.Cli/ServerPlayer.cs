@@ -12,7 +12,7 @@ namespace Gimbur.Cli;
 /// via the <c>/choose-action</c> HTTP endpoint. Supports both pure MCTS
 /// (<c>mcts-ai</c>) and NN-guided MCTS (<c>mcts-nn-ai</c>) server modes.
 /// </summary>
-internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDisposable
+internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IBenchmarkSearchStats, IDisposable
 {
     private readonly HttpClient _http;
     private readonly string _aiMode;
@@ -20,9 +20,13 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
     private readonly int _playerCount;
     private readonly int _searchTimeMs;
     private readonly int _maxRolloutDepth;
-    private readonly string? _nnUrl;
+    private readonly int? _maxSimulations;
+    private readonly string? _modelId;
+    private readonly string? _guidanceMode;
 
     public int TotalNnRequests { get; private set; }
+    public int EvaluationFailures { get; private set; }
+    public long SearchVisits { get; private set; }
     public int TotalNnStatesEvaluated { get; private set; }
     public int TotalPriorNodesRequested { get; private set; }
     public int TotalPriorActionsApplied { get; private set; }
@@ -43,7 +47,8 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
     /// <param name="playerCount">Number of players in the game.</param>
     /// <param name="searchTimeMs">MCTS search time limit in ms.</param>
     /// <param name="maxRolloutDepth">Maximum MCTS rollout depth.</param>
-    /// <param name="nnUrl">NN inference server URL (required for mcts-nn-ai).</param>
+    /// <param name="maxSimulations">Optional visit limit, subject to the action server's cap.</param>
+    /// <param name="modelId">Configured action-server model ID (required for mcts-nn-ai).</param>
     public ServerPlayer(
         string serverUrl,
         string aiMode,
@@ -51,7 +56,9 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
         int playerCount,
         int searchTimeMs,
         int maxRolloutDepth = 500,
-        string? nnUrl = null)
+        int? maxSimulations = null,
+        string? modelId = null,
+        SearchGuidance guidance = SearchGuidance.Combined)
     {
         _http = new HttpClient
         {
@@ -63,10 +70,12 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
         _playerCount = playerCount;
         _searchTimeMs = searchTimeMs;
         _maxRolloutDepth = maxRolloutDepth;
-        _nnUrl = nnUrl;
+        _maxSimulations = maxSimulations;
+        _modelId = modelId;
+        _guidanceMode = modelId is null ? null : SearchGuidanceNames.Format(guidance);
     }
 
-    public CatanState? Act(CatanState state, Random rng)
+    public CatanState? Act(CatanState state, CatanGameRandom rng)
     {
         var actions = state.Actions();
         if (actions.Length == 0) return null;
@@ -74,7 +83,7 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
         // For forced moves, skip the server call entirely.
         if (actions.Length == 1)
         {
-            return (CatanState)UnwrapCoreAction(actions[0]).DoCoreAction();
+            return UnwrapCoreAction(actions[0]).Sample(rng.Environment);
         }
 
         // Serialize state and call the server.
@@ -83,15 +92,19 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
         var request = new ServerChooseActionRequest
         {
             AiMode = _aiMode,
+            RulesId = GameConfig.RulesId,
             Config = _mapConfig,
             PlayerCount = _playerCount,
             State = serialized,
             SearchTimeMs = _searchTimeMs,
             MaxRolloutDepth = _maxRolloutDepth,
-            NnUrl = _nnUrl,
+            SearchSeed = rng.Search.Next(),
+            MaxSimulations = _maxSimulations,
+            ModelId = _modelId,
+            GuidanceMode = _guidanceMode,
         };
 
-        var response = _http.PostAsJsonAsync("choose-action", request, JsonOptions)
+        using var response = _http.PostAsJsonAsync("choose-action", request, JsonOptions)
             .GetAwaiter().GetResult();
 
         if (!response.IsSuccessStatusCode)
@@ -109,6 +122,8 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
             throw new InvalidOperationException("Server returned null response");
 
         TotalNnRequests += result.PriorNodesRequested + result.LeafEvaluationBatches;
+        EvaluationFailures += result.EvaluationFailures;
+        SearchVisits += result.TotalSimulations;
         TotalNnStatesEvaluated += result.PriorInferencesRequested + result.LeafEvaluationStates;
         TotalPriorNodesRequested += result.PriorNodesRequested;
         TotalPriorActionsApplied += result.PriorActionsApplied;
@@ -127,7 +142,7 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
                 catanAction.Arg1 == result.Arg1 &&
                 catanAction.Arg2 == result.Arg2)
             {
-                return (CatanState)catanAction.DoCoreAction();
+                return catanAction.Sample(rng.Environment);
             }
         }
 
@@ -178,16 +193,21 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IDis
     private sealed class ServerChooseActionRequest
     {
         public string? AiMode { get; init; }
+        public required string RulesId { get; init; }
         public string? Config { get; init; }
         public int PlayerCount { get; init; }
         public required string State { get; init; }
         public int? SearchTimeMs { get; init; }
         public int? MaxRolloutDepth { get; init; }
-        public string? NnUrl { get; init; }
+        public int? SearchSeed { get; init; }
+        public int? MaxSimulations { get; init; }
+        public string? ModelId { get; init; }
+        public string? GuidanceMode { get; init; }
     }
 
     private sealed class ServerChooseActionResponse
     {
+        public int EvaluationFailures { get; init; }
         public byte TypeTag { get; init; }
         public int Arg1 { get; init; }
         public int Arg2 { get; init; }

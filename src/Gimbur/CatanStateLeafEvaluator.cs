@@ -21,28 +21,35 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
     private readonly HttpClient _http;
     private readonly ConcurrentQueue<LeafEvaluationResponse> _mailbox = new();
     private readonly object _mailboxLock = new();
-    private readonly ConcurrentDictionary<long, long> _submittedAt = new();
+    private readonly ConcurrentDictionary<long, (QueuedLeafRequest Request, long Submitted)> _submittedAt = new();
     private readonly BlockingCollection<QueuedLeafRequest> _pending;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Thread _senderThread;
     private readonly int _batchSize;
     private readonly int _batchWindowMs;
+    private readonly int _queueCapacity;
     private long _completionVersion;
     private long _requestsQueued;
     private long _requestsSent;
     private long _requestsAcknowledged;
     private long _responsesPolled;
+    private long _rejected;
+    private long _failed;
+    private long _cancelled;
+    private (QueuedLeafRequest[] Requests, CancellationTokenSource Cancellation)? _activeBatch;
     private int _disposeStarted;
     private volatile bool _disposed;
 
-    public (long Queued, long Sent, long Acknowledged, long Polled, int Owned, int Mailbox)
+    public (long Queued, long Sent, long Acknowledged, long Polled, int Owned, int Mailbox,
+        long Rejected, long Failed, long Cancelled)
         Diagnostics => (
             Interlocked.Read(ref _requestsQueued),
             Interlocked.Read(ref _requestsSent),
             Interlocked.Read(ref _requestsAcknowledged),
             Interlocked.Read(ref _responsesPolled),
             _submittedAt.Count,
-            _mailbox.Count);
+            _mailbox.Count,
+            Interlocked.Read(ref _rejected), Interlocked.Read(ref _failed), Interlocked.Read(ref _cancelled));
 
     public CatanStateLeafEvaluator(string baseUrl)
         : this(baseUrl, new HttpClientHandler())
@@ -60,11 +67,16 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(queueCapacity, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
 
-        _http = new HttpClient(handler) { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/") };
+        _http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
+            Timeout = TimeSpan.FromSeconds(2),
+        };
         _pending = new BlockingCollection<QueuedLeafRequest>(
             new ConcurrentQueue<QueuedLeafRequest>(), queueCapacity);
         _batchSize = batchSize;
         _batchWindowMs = batchWindowMs;
+        _queueCapacity = queueCapacity;
         _senderThread = new Thread(SenderLoop) { IsBackground = true, Name = "CatanLeafEvaluator-Send" };
         _senderThread.Start();
     }
@@ -72,11 +84,12 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
     public bool Enqueue(long requestId, ICoreState[] states, int priority)
     {
         if (states.Length == 0 || _disposed)
-            return false;
+            return Reject();
 
         var request = new QueuedLeafRequest
         {
             RequestId = requestId,
+            PlayerCount = states[0].NumberOfPlayers,
             ActingPlayers = states.Select(state => ((CatanState)state).CurrentPlayer).ToArray(),
             Item = new LeafRequestItem
             {
@@ -87,8 +100,12 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
             },
         };
 
-        if (!_submittedAt.TryAdd(requestId, Environment.TickCount64))
-            return false;
+        lock (_mailboxLock)
+        {
+            if (_submittedAt.Count + _mailbox.Count >= _queueCapacity
+                || !_submittedAt.TryAdd(requestId, (request, Environment.TickCount64)))
+                return Reject();
+        }
         try
         {
             if (_pending.TryAdd(request))
@@ -101,9 +118,20 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
         {
             // Disposal completed the producer side between the initial check and add.
         }
-        _submittedAt.TryRemove(requestId, out _);
+        lock (_mailboxLock)
+            if (Owns(request))
+                _submittedAt.TryRemove(requestId, out _);
+        return Reject();
+    }
+
+    private bool Reject()
+    {
+        Interlocked.Increment(ref _rejected);
         return false;
     }
+
+    private bool Owns(QueuedLeafRequest request) =>
+        _submittedAt.TryGetValue(request.RequestId, out var pending) && pending.Request == request;
 
     private void SenderLoop()
     {
@@ -123,9 +151,7 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
                 while (queued.Count < _batchSize && _pending.TryTake(out var next))
                     queued.Add(next);
 
-                var owned = queued.Where(item => _submittedAt.ContainsKey(item.RequestId)).ToArray();
-                if (owned.Length > 0)
-                    SendBatch(owned, token);
+                SendBatch(queued, token);
             }
             catch (OperationCanceledException)
             {
@@ -138,8 +164,18 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
         }
     }
 
-    private void SendBatch(QueuedLeafRequest[] requests, CancellationToken cancellationToken)
+    private void SendBatch(List<QueuedLeafRequest> queued, CancellationToken shutdown)
     {
+        using var batchCancellation = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
+        QueuedLeafRequest[] requests;
+        lock (_mailboxLock)
+        {
+            requests = queued.Where(Owns).ToArray();
+            if (requests.Length == 0)
+                return;
+            _activeBatch = (requests, batchCancellation);
+        }
+        var cancellationToken = batchCancellation.Token;
         try
         {
             var payload = new LeafEnqueuePayload { Requests = requests.Select(x => x.Item).ToArray() };
@@ -165,15 +201,22 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
                 foreach (var item in result.Responses)
                 {
                     var requestId = long.Parse(item.Id);
-                    if (!_submittedAt.TryRemove(requestId, out var submitted))
-                        continue;
                     var request = requests.Single(request => request.RequestId == requestId);
+                    if (!Owns(request) || !_submittedAt.TryRemove(requestId, out var pending))
+                        continue;
+                    if (!ValidValues(item.Values, request))
+                    {
+                        Interlocked.Increment(ref _failed);
+                        _mailbox.Enqueue(new LeafEvaluationResponse(requestId, [], 0));
+                        addedResponse = true;
+                        continue;
+                    }
                     var values = item.Values.Select((vector, index) =>
                         PriorClient.RestoreAbsolutePlayerOrder(
                             Array.ConvertAll(vector, value => (double)value),
                             request.ActingPlayers[index])).ToArray();
                     _mailbox.Enqueue(new LeafEvaluationResponse(
-                        requestId, values, Math.Max(0, Environment.TickCount64 - submitted)));
+                        requestId, values, Math.Max(0, Environment.TickCount64 - pending.Submitted)));
                     addedResponse = true;
                 }
                 if (addedResponse)
@@ -186,17 +229,29 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
         catch
         {
             foreach (var request in requests)
-                FailIfOwned(request.RequestId);
+                FailIfOwned(request);
+        }
+        finally
+        {
+            lock (_mailboxLock)
+                _activeBatch = null;
         }
     }
 
-    private void FailIfOwned(long requestId)
+    private static bool ValidValues(float[][]? vectors, QueuedLeafRequest request) =>
+        vectors is not null && vectors.Length == request.ActingPlayers.Length && vectors.All(vector =>
+            vector is not null && vector.Length == request.PlayerCount
+            && vector.All(value => float.IsFinite(value) && value is >= 0 and <= 1)
+            && Math.Abs(vector.Sum() - 1) < 1e-4);
+
+    private void FailIfOwned(QueuedLeafRequest request)
     {
         lock (_mailboxLock)
         {
-            if (!_submittedAt.TryRemove(requestId, out _))
+            if (!Owns(request) || !_submittedAt.TryRemove(request.RequestId, out _))
                 return;
-            _mailbox.Enqueue(new LeafEvaluationResponse(requestId, [], 0));
+            Interlocked.Increment(ref _failed);
+            _mailbox.Enqueue(new LeafEvaluationResponse(request.RequestId, [], 0));
             NotifyCompletion();
         }
     }
@@ -250,13 +305,19 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
         lock (_mailboxLock)
         {
             foreach (var requestId in requestIds)
-                _submittedAt.TryRemove(requestId, out _);
+                if (_submittedAt.TryRemove(requestId, out _))
+                    Interlocked.Increment(ref _cancelled);
+
+            if (_activeBatch is { } batch && batch.Requests.All(request => !Owns(request)))
+                batch.Cancellation.Cancel();
 
             var keep = new List<LeafEvaluationResponse>();
             while (_mailbox.TryDequeue(out var response))
             {
                 if (!requestIds.Contains(response.RequestId))
                     keep.Add(response);
+                else
+                    Interlocked.Increment(ref _cancelled);
             }
             foreach (var response in keep)
                 _mailbox.Enqueue(response);
@@ -289,6 +350,7 @@ public sealed class CatanStateLeafEvaluator : ILeafEvaluator, IDisposable
     private sealed class QueuedLeafRequest
     {
         public long RequestId { get; init; }
+        public int PlayerCount { get; init; }
         public int[] ActingPlayers { get; init; } = [];
         public LeafRequestItem Item { get; init; } = new();
     }

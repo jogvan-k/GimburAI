@@ -33,6 +33,10 @@ public enum PriorMode
 public sealed class PriorClient : IPriorClient, IDisposable
 {
     private readonly HttpClient _http;
+    private readonly string _clientQuery = $"?client_id={Guid.NewGuid():N}";
+    private readonly object _ownershipLock = new();
+    private readonly ConcurrentQueue<string> _cancellations = new();
+    private long _requestSequence;
     private readonly ConcurrentDictionary<long, PriorResponse> _completed = new();
     private readonly Thread _pollThread;
     private readonly Thread _senderThread;
@@ -41,6 +45,7 @@ public sealed class PriorClient : IPriorClient, IDisposable
     private readonly CancellationTokenSource _shutdown = new();
     private volatile bool _disposed;
     private readonly PriorMode _mode;
+    private readonly bool _includeValues;
     private readonly ConcurrentDictionary<long, PendingStateRequest> _pendingState = new();
 
     /// <summary>
@@ -56,6 +61,12 @@ public sealed class PriorClient : IPriorClient, IDisposable
     private long _pollEmptyCount;
     private long _enqueueFireCount;
     private long _enqueueErrorCount;
+    private long _cancelledCount;
+    private long _invalidResponseCount;
+
+    public (long RejectedOrFailed, long Cancelled, int Pending, int Completed) Diagnostics => (
+        Interlocked.Read(ref _enqueueErrorCount) + Interlocked.Read(ref _invalidResponseCount),
+        Interlocked.Read(ref _cancelledCount), _pendingState.Count, _completed.Count);
 
     /// <summary>
     private const int EnqueueQueueCapacity = 16384;
@@ -75,8 +86,8 @@ public sealed class PriorClient : IPriorClient, IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    public PriorClient(string baseUrl, PriorMode mode = PriorMode.State, bool pooled = false)
-        : this(baseUrl, new HttpClientHandler(), mode, pooled)
+    public PriorClient(string baseUrl, PriorMode mode = PriorMode.State, bool pooled = false, bool includeValues = true)
+        : this(baseUrl, new HttpClientHandler(), mode, pooled, includeValues)
     {
     }
 
@@ -84,10 +95,16 @@ public sealed class PriorClient : IPriorClient, IDisposable
         string baseUrl,
         HttpMessageHandler handler,
         PriorMode mode = PriorMode.State,
-        bool pooled = false)
+        bool pooled = false,
+        bool includeValues = true)
     {
         _mode = mode;
-        _http = new HttpClient(handler) { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/") };
+        _includeValues = includeValues;
+        _http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
+            Timeout = TimeSpan.FromSeconds(2),
+        };
 
         // Start background thread that polls the server for completed results.
         _pollThread = new Thread(PollLoop)
@@ -147,20 +164,28 @@ public sealed class PriorClient : IPriorClient, IDisposable
 
         var request = new PriorRequestItem
         {
-            Id = nodeId.ToString(),
+            Id = $"{nodeId}:{Interlocked.Increment(ref _requestSequence)}",
             ParentState = CatanStateSerializer.SerializeCompact((CatanState)parentState),
             LegalPolicyIndices = legalIndices,
             Priority = depth,
         };
 
-        _pendingState[nodeId] = new PendingStateRequest(
-            legalIndices, outcomeCounts, parent.NumberOfPlayers, parent.CurrentPlayer,
-            serializer.PolicySize);
-        if (!_enqueueQueue.TryAdd(request))
+        lock (_ownershipLock)
         {
-            _pendingState.TryRemove(nodeId, out _);
-            Interlocked.Increment(ref _enqueueErrorCount);
-            return 0;
+            if (_disposed || _pendingState.Count + _completed.Count >= EnqueueQueueCapacity
+                || _completed.ContainsKey(nodeId) || !_pendingState.TryAdd(nodeId, new PendingStateRequest(
+                    request.Id, legalIndices, outcomeCounts, parent.NumberOfPlayers, parent.CurrentPlayer,
+                    serializer.PolicySize)))
+            {
+                Interlocked.Increment(ref _enqueueErrorCount);
+                return 0;
+            }
+            if (!_enqueueQueue.TryAdd(request))
+            {
+                _pendingState.TryRemove(nodeId, out _);
+                Interlocked.Increment(ref _enqueueErrorCount);
+                return 0;
+            }
         }
         Interlocked.Increment(ref _enqueueFireCount);
 
@@ -174,6 +199,7 @@ public sealed class PriorClient : IPriorClient, IDisposable
         {
             try
             {
+                SendCancellations(token);
                 if (!_enqueueQueue.TryTake(out var first, 5, token))
                     continue;
                 if (token.WaitHandle.WaitOne(EnqueueBatchWindowMs))
@@ -181,7 +207,9 @@ public sealed class PriorClient : IPriorClient, IDisposable
                 var batch = new List<PriorRequestItem>(EnqueueBatchSize) { first };
                 while (batch.Count < EnqueueBatchSize && _enqueueQueue.TryTake(out var next))
                     batch.Add(next);
-                SendEnqueueBatch(batch, token);
+                batch.RemoveAll(request => !Owns(request.Id));
+                if (batch.Count > 0)
+                    SendEnqueueBatch(batch, token);
             }
             catch (OperationCanceledException)
             {
@@ -194,26 +222,68 @@ public sealed class PriorClient : IPriorClient, IDisposable
         }
     }
 
+    private static bool TryNodeId(string wireId, out long nodeId)
+    {
+        var separator = wireId.IndexOf(':');
+        return long.TryParse(wireId.AsSpan(0, separator >= 0 ? separator : wireId.Length), out nodeId);
+    }
+
+    private bool Owns(string wireId) => TryNodeId(wireId, out var id)
+        && _pendingState.TryGetValue(id, out var pending) && pending.WireId == wireId;
+
+    private void SendCancellations(CancellationToken token)
+    {
+        var ids = new List<string>(EnqueueBatchSize);
+        while (ids.Count < EnqueueBatchSize && _cancellations.TryDequeue(out var id))
+            ids.Add(id);
+        if (ids.Count == 0)
+            return;
+        try
+        {
+            using var response = _http.PostAsJsonAsync("state/prior-cancel" + _clientQuery,
+                new { ids }, JsonOptions, token).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            Interlocked.Add(ref _enqueueErrorCount, ids.Count);
+        }
+    }
+
     private void SendEnqueueBatch(List<PriorRequestItem> batch, CancellationToken token)
     {
         try
         {
             using var response = _http.PostAsJsonAsync(
-                "state/prior-enqueue",
+                "state/prior-enqueue" + _clientQuery,
                 new PriorEnqueuePayload { Requests = batch.ToArray() },
                 JsonOptions,
                 token).GetAwaiter().GetResult();
             response.EnsureSuccessStatusCode();
+            var accepted = response.Content.ReadFromJsonAsync<PriorEnqueueResponse>(JsonOptions, token)
+                .GetAwaiter().GetResult();
+            foreach (var id in accepted?.DroppedIds ?? [])
+                Fail(id);
         }
         catch (OperationCanceledException) when (_disposed)
         {
         }
         catch
         {
-            Interlocked.Add(ref _enqueueErrorCount, batch.Count);
             foreach (var request in batch)
-                if (long.TryParse(request.Id, out var nodeId))
-                    _pendingState.TryRemove(nodeId, out _);
+                Fail(request.Id);
+        }
+    }
+
+    private void Fail(string wireId)
+    {
+        lock (_ownershipLock)
+        {
+            if (TryNodeId(wireId, out var id) && Owns(wireId) && _pendingState.TryRemove(id, out _))
+            {
+                Interlocked.Increment(ref _enqueueErrorCount);
+                _completed[id] = new PriorResponse(id, [], []);
+            }
         }
     }
 
@@ -296,20 +366,55 @@ public sealed class PriorClient : IPriorClient, IDisposable
     /// </summary>
     public void Flush(IReadOnlySet<long> knownNodeIds)
     {
-        foreach (var nodeId in knownNodeIds)
+        lock (_ownershipLock)
         {
-            _pendingState.TryRemove(nodeId, out _);
-            _completed.TryRemove(nodeId, out _);
+            if (_disposed) return;
+            foreach (var nodeId in knownNodeIds)
+            {
+                if (_pendingState.TryRemove(nodeId, out var pending))
+                {
+                    Interlocked.Increment(ref _cancelledCount);
+                    if (_cancellations.Count < EnqueueQueueCapacity)
+                        _cancellations.Enqueue(pending.WireId);
+                }
+                _completed.TryRemove(nodeId, out _);
+            }
         }
     }
 
     public void Dispose()
     {
-        _disposed = true;
-        _enqueueQueue.CompleteAdding();
+        bool needsFlush;
+        lock (_ownershipLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            needsFlush = !_pendingState.IsEmpty || !_cancellations.IsEmpty;
+            _enqueueQueue.CompleteAdding();
+        }
         _shutdown.Cancel();
-        _senderThread.Join(timeout: TimeSpan.FromSeconds(2));
-        _pollThread.Join(timeout: TimeSpan.FromSeconds(2));
+        _senderThread.Join();
+        _pollThread.Join();
+        if (needsFlush)
+        {
+            try
+            {
+                using var response = _http.PostAsync("state/prior-flush" + _clientQuery, null)
+                    .GetAwaiter().GetResult();
+                response.EnsureSuccessStatusCode();
+            }
+            catch (HttpRequestException)
+            {
+                Interlocked.Increment(ref _enqueueErrorCount);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref _enqueueErrorCount);
+            }
+        }
+        _pendingState.Clear();
+        _cancellations.Clear();
+        _completed.Clear();
 
         _http.Dispose();
         _enqueueQueue.Dispose();
@@ -320,16 +425,22 @@ public sealed class PriorClient : IPriorClient, IDisposable
 
     private void PollLoop()
     {
-        const string endpoint = "state/prior-collect";
+        var endpoint = "state/prior-collect" + _clientQuery;
+        var token = _shutdown.Token;
         while (!_disposed)
         {
             try
             {
-                using var response = _http.PostAsync(endpoint, null).GetAwaiter().GetResult();
+                if (_pendingState.IsEmpty)
+                {
+                    token.WaitHandle.WaitOne(PollIntervalMs);
+                    continue;
+                }
+                using var response = _http.PostAsync(endpoint, null, token).GetAwaiter().GetResult();
                 if (response.IsSuccessStatusCode)
                 {
                     var result = response.Content
-                        .ReadFromJsonAsync<PriorCollectPayload>(JsonOptions)
+                         .ReadFromJsonAsync<PriorCollectPayload>(JsonOptions, token)
                         .GetAwaiter()
                         .GetResult();
 
@@ -339,23 +450,28 @@ public sealed class PriorClient : IPriorClient, IDisposable
                     {
                         foreach (var r in result.Responses)
                         {
-                            if (long.TryParse(r.Id, out var nodeId))
+                            lock (_ownershipLock)
                             {
-                                var priors = Array.ConvertAll(r.Priors, value => (double)value);
-                                if (_pendingState.TryRemove(nodeId, out var pendingState))
+                                if (!TryNodeId(r.Id, out var nodeId) || !Owns(r.Id)
+                                    || !_pendingState.TryRemove(nodeId, out var pendingState))
+                                    continue;
+                                if (r.Priors.Length != pendingState.OutcomeCounts.Length
+                                    || r.Priors.Any(value => !float.IsFinite(value) || value < 0))
                                 {
-                                    var valueEstimates = NormalizePlayerValues(
-                                        r.PlayerWinProbabilities, pendingState.PlayerCount);
-                                    valueEstimates = RestoreAbsolutePlayerOrder(
-                                        valueEstimates, pendingState.ActingPlayer);
-                                    var flattened = MapFullStatePolicy(
-                                        priors, pendingState.OutcomeCounts);
-                                    var densePriors = ToDensePolicy(
-                                        priors, pendingState.LegalPolicyIndices,
-                                        pendingState.PolicySize);
-                                    _completed[nodeId] = new PriorResponse(
-                                        nodeId, flattened, valueEstimates, densePriors);
+                                    Interlocked.Increment(ref _invalidResponseCount);
+                                    _completed[nodeId] = new PriorResponse(nodeId, [], []);
+                                    continue;
                                 }
+                                var priors = Array.ConvertAll(r.Priors, value => (double)value);
+                                var valueEstimates = _includeValues
+                                    ? RestoreAbsolutePlayerOrder(
+                                        NormalizePlayerValues(r.PlayerWinProbabilities, pendingState.PlayerCount),
+                                        pendingState.ActingPlayer)
+                                    : [];
+                                var flattened = MapFullStatePolicy(priors, pendingState.OutcomeCounts);
+                                var densePriors = ToDensePolicy(priors, pendingState.LegalPolicyIndices,
+                                    pendingState.PolicySize);
+                                _completed[nodeId] = new PriorResponse(nodeId, flattened, valueEstimates, densePriors);
                                 Interlocked.Increment(ref _pollResponsesReceived);
                             }
                         }
@@ -372,7 +488,7 @@ public sealed class PriorClient : IPriorClient, IDisposable
                 Interlocked.Increment(ref _pollErrorCount);
             }
 
-            Thread.Sleep(PollIntervalMs);
+            token.WaitHandle.WaitOne(PollIntervalMs);
         }
     }
 
@@ -428,6 +544,11 @@ public sealed class PriorClient : IPriorClient, IDisposable
         public PriorRequestItem[] Requests { get; init; } = [];
     }
 
+    private sealed class PriorEnqueueResponse
+    {
+        public string[] DroppedIds { get; init; } = [];
+    }
+
     private sealed class PriorRequestItem
     {
         public string Id { get; init; } = "";
@@ -442,6 +563,7 @@ public sealed class PriorClient : IPriorClient, IDisposable
     }
 
     private sealed record PendingStateRequest(
+        string WireId,
         int[] LegalPolicyIndices,
         int[] OutcomeCounts,
         int PlayerCount,

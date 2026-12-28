@@ -88,6 +88,24 @@ public class CatanStateLeafEvaluatorTests
     }
 
     [Test]
+    public void CapacityRejectionAndInFlightCancellationAreCounted()
+    {
+        using var handler = new RecordingHandler(blockResponse: true);
+        using var evaluator = new CatanStateLeafEvaluator("http://localhost", handler, queueCapacity: 1);
+        var state = CreateState();
+        Assert.That(evaluator.Enqueue(1, [state], 1), Is.True);
+        Assert.That(handler.RequestReceived.Wait(TimeSpan.FromSeconds(2)), Is.True);
+        Assert.That(evaluator.Enqueue(2, [state], 1), Is.False);
+        evaluator.Cancel(new HashSet<long> { 1 });
+
+        Assert.That(handler.RequestCancelled.Wait(TimeSpan.FromSeconds(2)), Is.True);
+        Assert.That(evaluator.Diagnostics.Owned, Is.Zero);
+        Assert.That(evaluator.Diagnostics.Mailbox, Is.Zero);
+        Assert.That(evaluator.Diagnostics.Rejected, Is.EqualTo(1));
+        Assert.That(evaluator.Diagnostics.Cancelled, Is.EqualTo(1));
+    }
+
+    [Test]
     public void MismatchedResponseIds_ProduceInvalidResponses()
     {
         using var handler = new RecordingHandler(
@@ -200,6 +218,7 @@ public class CatanStateLeafEvaluatorTests
 
         public ConcurrentQueue<string> RequestBodies { get; } = new();
         public ManualResetEventSlim RequestReceived { get; } = new();
+        public ManualResetEventSlim RequestCancelled { get; } = new();
 
         public void ReleaseResponse() => _responseRelease.TrySetResult();
 
@@ -212,7 +231,14 @@ public class CatanStateLeafEvaluatorTests
             RequestBodies.Enqueue(body);
             RequestReceived.Set();
             if (blockResponse)
-                await _responseRelease.Task.WaitAsync(cancellationToken);
+            {
+                try { await _responseRelease.Task.WaitAsync(cancellationToken); }
+                catch (OperationCanceledException)
+                {
+                    RequestCancelled.Set();
+                    throw;
+                }
+            }
             return Response(status, responseBody ?? BuildResponse(body));
         }
 

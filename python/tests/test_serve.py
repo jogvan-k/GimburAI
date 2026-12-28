@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 import torch
 from test_data_loader import MINI_BOARD, MINI_STATE_ONLY
+from test_tokenizer import MINI_STATE, SMALL_STATE, STANDARD_STATE
 
-from gimbur_nn.game_config import MINI_2P
+from gimbur_nn.game_config import ALL_CONFIGS, MINI_2P
 from gimbur_nn.serve import (
     _PRIOR_QUEUE_CAPACITY,
     InferenceDiagnostics,
@@ -19,7 +20,9 @@ from gimbur_nn.serve import (
     LeafRequest,
     LeafResponseItem,
     PredictPlayerRequest,
+    PredictRequest,
     PredictResponse,
+    PriorEnqueueRequest,
     PriorQueue,
     PriorRequest,
     PriorResponseItem,
@@ -58,25 +61,21 @@ def test_prior_response_can_carry_full_player_distribution() -> None:
     assert response.player_win_probabilities == [0.6, 0.4]
 
 
-def test_batch_window_collects_request_arriving_after_first_dequeue() -> None:
+def test_batch_window_collects_request_arriving_after_first_dequeue(monkeypatch) -> None:
     queue: PriorQueue[PriorRequest] = PriorQueue()
     queue.enqueue(
         PriorRequest(id="first", parent_state="state", legal_policy_indices=[0], priority=0)
     )
 
-    async def collect() -> list[PriorRequest]:
-        async def enqueue_second() -> None:
-            await asyncio.sleep(0.0005)
-            queue.enqueue(
-                PriorRequest(id="second", parent_state="state", legal_policy_indices=[0], priority=0)
-            )
+    async def enqueue_second(milliseconds: float) -> None:
+        assert milliseconds == pytest.approx(0.0015)
+        queue.enqueue(PriorRequest(
+            id="second", parent_state="state", legal_policy_indices=[0], priority=0,
+        ))
 
-        producer = asyncio.create_task(enqueue_second())
-        batch = await _dequeue_with_window(queue, batch_size=32, batch_window_ms=1.5)
-        await producer
-        return batch
-
-    assert [request.id for request in asyncio.run(collect())] == ["first", "second"]
+    monkeypatch.setattr("gimbur_nn.serve.asyncio.sleep", enqueue_second)
+    batch = asyncio.run(_dequeue_with_window(queue, batch_size=32, batch_window_ms=1.5))
+    assert [request.id for request in batch] == ["first", "second"]
 
 
 def test_inference_diagnostics_reports_batch_and_stage_averages() -> None:
@@ -104,35 +103,59 @@ def test_inference_diagnostics_reports_batch_and_stage_averages() -> None:
     assert snapshot["average_forward_ms"] == 4
 
 
-def test_predict_player_gathers_from_one_unrotated_vector_inference(monkeypatch) -> None:
+@pytest.mark.parametrize("config", ALL_CONFIGS, ids=lambda cfg: cfg.name)
+def test_predict_player_gathers_from_the_actor_canonical_vector(config) -> None:
+    n = config.player_count
+    base = {"mini": MINI_STATE, "small": SMALL_STATE, "standard": STANDARD_STATE}[config.map_name]
+    sections = base.split("|")
+    for section, width in ((7, 5), (8, 1), (9, 5)):
+        sections[section] = "/".join(str(p) * width for p in range(1, n + 1))
+    if n == 2 and config.map_name == "standard":
+        for section in (5, 6):
+            sections[section] = sections[section].replace("*", "-")
+    pairs = [(actor, player) for actor in range(1, n + 1) for player in range(1, n + 1)]
+    states = []
+    for actor, _ in pairs:
+        sections[3] = "-+*^"[actor - 1] + sections[3][1:]
+        states.append("|".join(sections))
+
+    tokenizer = StateTokenizer(config)
+    expected_tokens = tokenizer.tokenize_batch([tokenizer.canonicalize(state) for state in states])
+
     class FixedModel(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.calls = 0
 
-        def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        def forward(self, tokens: torch.Tensor) -> dict[str, torch.Tensor]:
             self.calls += 1
-            assert tokens.shape[0] == 2
-            return torch.tensor([[2.0, 0.0], [2.0, 0.0]])
+            assert torch.equal(tokens, expected_tokens)
+            return {
+                "value": torch.arange(n, dtype=torch.float).repeat(len(pairs), 1),
+                "policy": torch.zeros(len(pairs), config.policy_size),
+            }
 
     model = FixedModel()
-    monkeypatch.setattr(
-        StateTokenizer,
-        "rotate_player_state",
-        lambda *args: pytest.fail("predict-player must not rotate states"),
-    )
     app = create_app(
         state_model=model,
         state_device=torch.device("cpu"),
-        state_game_cfg=MINI_2P,
+        state_game_cfg=config,
     )
-    state = MINI_BOARD + "|" + MINI_STATE_ONLY
 
     endpoint = next(route.endpoint for route in app.routes if route.path == "/state/predict-player")
-    response = asyncio.run(endpoint(PredictPlayerRequest(states=[state, state], players=[1, 2])))
-
+    response = asyncio.run(
+        endpoint(PredictPlayerRequest(states=states, players=[player for _, player in pairs]))
+    )
     assert model.calls == 1
-    assert response.win_probabilities == pytest.approx([0.880797, 0.119203])
+
+    predict = next(route.endpoint for route in app.routes if route.path == "/state/predict")
+    vectors = asyncio.run(predict(PredictRequest(states=states))).player_win_probabilities
+    assert response.win_probabilities == pytest.approx(
+        [
+            vector[(player - actor) % n]
+            for vector, (actor, player) in zip(vectors, pairs, strict=True)
+        ]
+    )
 
 
 def test_state_predict_returns_complete_policy_and_canonical_value() -> None:
@@ -325,10 +348,69 @@ def test_leaf_queue_cancellation_removes_queued_request() -> None:
 
 def test_leaf_queue_cancellation_removes_completed_result() -> None:
     queue: PriorQueue[LeafRequest] = PriorQueue()
+    queue.enqueue(LeafRequest(id="cancel", states=["state"], priority=1))
+    queue.dequeue_batch(1)
     queue.add_results([LeafResponseItem(id="cancel", values=[[0.5, 0.5]])])
 
     assert queue.cancel({"cancel"}) == (0, 1)
     assert queue.collect_results() == []
+
+
+def test_queue_scopes_overlapping_ids_and_bounds_uncollected_results() -> None:
+    queue: PriorQueue[PriorRequest] = PriorQueue(capacity=2)
+    for owner in ("a", "b"):
+        request = PriorRequest(
+            id="node", parent_state="state", legal_policy_indices=[0], priority=0
+        )
+        assert queue.enqueue(request.model_copy(update={"id": owner + "\x00node"}))
+    batch = queue.dequeue_batch(2)
+    queue.add_results(
+        [PriorResponseItem(id=item.id, priors=[float(index)]) for index, item in enumerate(batch)]
+    )
+
+    assert not queue.enqueue(request)
+    assert queue.collect_results() == []
+    assert queue.collect_results("b\x00") == [PriorResponseItem(id="node", priors=[1.0])]
+    queue.flush("a\x00")
+    assert queue.pending_count() == 0
+    assert queue.diagnostics()["rejected"] == 1
+    assert queue.diagnostics()["cancelled"] == 1
+
+
+def test_prior_worker_isolates_clients_and_survives_malformed_request() -> None:
+    class FixedModel(torch.nn.Module):
+        def forward(self, tokens: torch.Tensor) -> dict[str, torch.Tensor]:
+            return {
+                "value": torch.zeros(tokens.shape[0], 2),
+                "policy": torch.zeros(tokens.shape[0], MINI_2P.policy_size),
+            }
+
+    app = create_app(FixedModel(), torch.device("cpu"), MINI_2P)
+    endpoints = {route.path: route.endpoint for route in app.routes}
+    enqueue = endpoints["/state/prior-enqueue"]
+    collect = endpoints["/state/prior-collect"]
+    state = MINI_BOARD + "|" + MINI_STATE_ONLY
+
+    async def exercise() -> None:
+        async with app.router.lifespan_context(app):
+            for client, legal in (("a" * 32, [-1]), ("b" * 32, [0])):
+                request = PriorEnqueueRequest(requests=[
+                    PriorRequest(id="same", parent_state=state, legal_policy_indices=legal,
+                                 priority=0),
+                ])
+                assert (await enqueue(request, client)).status_code == 202
+            async with asyncio.timeout(5):
+                for client, prior in (("b" * 32, [1.0]), ("a" * 32, [])):
+                    while True:
+                        result = await collect(client)
+                        if result.responses:
+                            break
+                        await asyncio.sleep(0.001)
+                    assert result.responses[0].id == "same"
+                    assert result.responses[0].priors == prior
+            assert (await endpoints["/diagnostics"]())["queues"]["prior_pending"] == 0
+
+    asyncio.run(exercise())
 
 
 def test_leaf_queue_cancellation_suppresses_in_flight_result() -> None:

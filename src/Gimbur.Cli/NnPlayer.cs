@@ -28,7 +28,7 @@ internal sealed class NnPlayer : IBenchmarkPlayer, INnStatsProvider
         _client = client;
     }
 
-    public CatanState? Act(CatanState state, Random rng)
+    public CatanState? Act(CatanState state, CatanGameRandom rng)
     {
         var coreActions = state.Actions();
         if (coreActions.Length == 0) return null;
@@ -36,7 +36,7 @@ internal sealed class NnPlayer : IBenchmarkPlayer, INnStatsProvider
         // Forced action — no decision to make.
         if (coreActions.Length == 1)
         {
-            return (CatanState)UnwrapCoreAction(coreActions[0]).DoCoreAction();
+            return UnwrapCoreAction(coreActions[0]).Sample(rng.Environment);
         }
 
         var actions = coreActions.Select(UnwrapCoreAction).ToArray();
@@ -51,7 +51,7 @@ internal sealed class NnPlayer : IBenchmarkPlayer, INnStatsProvider
         var legalIndices = actions.Select(action => serializer.IndexOf(state, action)).ToArray();
         var policy = serializer.MaskAndNormalize(densePolicy, legalIndices);
         var bestIndex = Array.IndexOf(policy, policy.Max());
-        return (CatanState)actions[bestIndex].DoCoreAction();
+        return actions[bestIndex].Sample(rng.Environment);
     }
 
     private static CatanAction UnwrapCoreAction(CoreAction coreAction)

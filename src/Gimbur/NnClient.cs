@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Gimbur.Rules;
 
 namespace Gimbur;
 
@@ -8,7 +9,6 @@ namespace Gimbur;
 /// HTTP client for the Python GimburNet inference server.
 /// Sends serialized game state strings to <c>/state/predict</c> and returns
 /// per-state player win probability distributions.
-/// Placement requests go to <c>/placement/predict</c>.
 /// </summary>
 public sealed class NnClient : IDisposable
 {
@@ -61,9 +61,9 @@ public sealed class NnClient : IDisposable
 
     /// <summary>
     /// Sends compact state strings together with target player numbers to
-    /// the <c>/state/predict-player</c> endpoint.  The server rotates each state
-    /// so that the target player becomes player 1, runs inference, and
-    /// returns a scalar expected win probability for each state.
+    /// the <c>/state/predict-player</c> endpoint. The server rotates each state
+    /// so that the acting player becomes player 1, then returns the target
+    /// player's entry from the actor-relative value vector.
     /// </summary>
     /// <param name="compactStates">Compact serialized game states.</param>
     /// <param name="players">1-based target player for each state.</param>
@@ -208,6 +208,35 @@ public sealed class NnClient : IDisposable
     }
 
     public void Dispose() => _http.Dispose();
+
+    /// <summary>Reject an inference peer whose rules, state layout or policy shape is incompatible.</summary>
+    public async Task EnsureCompatibleModelAsync(BoardTopology topology, int playerCount, CancellationToken cancellation = default)
+    {
+        var map = topology == BoardTopology.Mini ? "mini"
+            : topology == BoardTopology.Small ? "small" : "standard";
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        var metadata = await _http.GetFromJsonAsync<JsonElement>("metadata", deadline.Token);
+        var requirements = new (string Field, object Expected)[]
+        {
+            ("rules_id", GameConfig.RulesId),
+            ("state_schema", CatanState.StateSchemaId),
+            ("policy_schema", CatanPolicySerializer.SchemaId),
+            ("game_config", $"{map}_{playerCount}p"),
+            ("state_token_size", CatanStateSerializer.CompactTokenCount(topology, playerCount)),
+            ("policy_size", new CatanPolicySerializer(topology, playerCount).PolicySize),
+        };
+        if (metadata.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Inference metadata is not an object.");
+        foreach (var (field, expected) in requirements)
+        {
+            if (!metadata.TryGetProperty(field, out var actual)
+                || (expected is int count
+                    ? actual.ValueKind != JsonValueKind.Number || !actual.TryGetInt32(out var value) || value != count
+                    : actual.ValueKind != JsonValueKind.String || actual.GetString() != (string)expected))
+                throw new InvalidDataException($"Inference metadata '{field}' must be {expected}.");
+        }
+    }
 
     private sealed class PredictRequest
     {

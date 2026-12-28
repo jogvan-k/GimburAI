@@ -41,6 +41,11 @@ internal record BenchmarkOptions
 {
     public required uint NumberOfGames { get; init; }
     public int Seed { get; init; }
+    public GameAllocation[]? Allocation { get; init; }
+    public int[][]? SeatSchedule { get; init; }
+    public string? EvidenceId { get; init; }
+    public Dictionary<string, string>? ModelDigests { get; init; }
+    public SearchGuidance Guidance { get; init; }
     public string? MapConfig { get; init; }
     public string Verbosity { get; init; } = "normal";
 
@@ -83,6 +88,7 @@ internal record BenchmarkOptions
     /// Defaults to <c>http://localhost:5123</c>.
     /// </summary>
     public string ServerUrl { get; init; } = "http://localhost:5123";
+    public string[]? ServerModelIds { get; init; }
 
     /// <summary>
     /// Maximum tree depth for NN prior requests (server-mcts-nn only).
@@ -103,11 +109,11 @@ internal interface IBenchmarkPlayer
     /// Choose and apply the next action, returning the resulting state.
     /// Returns null if no action can be taken (game should stop).
     /// </summary>
-    CatanState? Act(CatanState state, Random rng);
+    CatanState? Act(CatanState state, CatanGameRandom rng);
 }
 
 /// <summary>Routes initial setup and normal play to separate benchmark players.</summary>
-internal sealed class PhaseSwitchingPlayer : IBenchmarkPlayer, INnStatsProvider, IDisposable
+internal sealed class PhaseSwitchingPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmarkSearchStats, IDisposable
 {
     private readonly IBenchmarkPlayer _placement;
     private readonly IBenchmarkPlayer _mainGame;
@@ -120,8 +126,13 @@ internal sealed class PhaseSwitchingPlayer : IBenchmarkPlayer, INnStatsProvider,
 
     public int TotalNnRequests => Stats(_placement).Requests + Stats(_mainGame).Requests;
     public int TotalNnStatesEvaluated => Stats(_placement).States + Stats(_mainGame).States;
+    public int EvaluationFailures =>
+        ((_placement as IBenchmarkSearchStats)?.EvaluationFailures ?? 0)
+        + ((_mainGame as IBenchmarkSearchStats)?.EvaluationFailures ?? 0);
+    public long SearchVisits => ((_placement as IBenchmarkSearchStats)?.SearchVisits ?? 0)
+        + ((_mainGame as IBenchmarkSearchStats)?.SearchVisits ?? 0);
 
-    public CatanState? Act(CatanState state, Random rng) => IsInitialPlacement(state.Stage)
+    public CatanState? Act(CatanState state, CatanGameRandom rng) => IsInitialPlacement(state.Stage)
         ? _placement.Act(state, rng)
         : _mainGame.Act(state, rng);
 
@@ -185,15 +196,15 @@ internal static class BenchmarkConfidence
 /// </summary>
 internal sealed class RandomPlayer : IBenchmarkPlayer
 {
-    public CatanState? Act(CatanState state, Random rng)
+    public CatanState? Act(CatanState state, CatanGameRandom rng)
     {
         var coreActions = state.Actions();
         if (coreActions.Length == 0) return null;
 
-        var roll = rng.Next(coreActions.Length);
+        var roll = rng.Exploration.Next(coreActions.Length);
         var chosen = coreActions[roll];
 
-        return (CatanState)UnwrapCoreAction(chosen).DoCoreAction();
+        return UnwrapCoreAction(chosen).Sample(rng.Environment);
     }
 
     private static CatanAction UnwrapCoreAction(CoreAction coreAction)
@@ -213,11 +224,11 @@ internal sealed class GreedyPlayer : IBenchmarkPlayer
 {
     private readonly GreedyActionSelector _selector = new();
 
-    public CatanState? Act(CatanState state, Random rng)
+    public CatanState? Act(CatanState state, CatanGameRandom rng)
     {
-        var action = _selector.ChooseAction(state, rng);
+        var action = _selector.ChooseAction(state, rng.Exploration);
         if (action is null) return null;
-        return (CatanState)action.DoCoreAction();
+        return action.Sample(rng.Environment);
     }
 }
 
@@ -226,11 +237,13 @@ internal sealed class GreedyPlayer : IBenchmarkPlayer
 /// skips forced moves, follows the best path, and reuses the search tree.
 /// Accumulates prior stats across all MCTS decisions for reporting.
 /// </summary>
-internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider
+internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmarkSearchStats
 {
     private readonly Kjarni.MCTS.AI.MonteCarloTreeSearch _mcts;
     private readonly bool _reuseTree;
     private Kjarni.MCTS.Types.MCTSState? _mctsRoot;
+    public int EvaluationFailures { get; private set; }
+    public long SearchVisits { get; private set; }
 
     /// <summary>Total nodes for which a prior was requested across all MCTS decisions in this game.</summary>
     public int TotalPriorNodesRequested { get; private set; }
@@ -254,21 +267,23 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider
     int INnStatsProvider.TotalNnRequests => TotalPriorNodesRequested;
     int INnStatsProvider.TotalNnStatesEvaluated => TotalPriorInferencesRequested;
 
-    public MctsPlayer(MCTSConfig config, bool reuseTree = true)
+    public MctsPlayer(MCTSConfig config, Random searchRandom, bool reuseTree = true)
     {
-        _mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(config);
+        _mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(config, searchRandom);
         _reuseTree = reuseTree;
     }
 
-    public CatanState? Act(CatanState state, Random rng)
+    public CatanState? Act(CatanState state, CatanGameRandom rng)
     {
         var actions = state.Actions();
         if (actions.Length == 0) return null;
+        if (_mctsRoot is not null && !_mctsRoot.State.Equals(state))
+            _mctsRoot = null;
 
         if (actions.Length == 1)
         {
             // Forced action — apply without running MCTS.
-            var next = (CatanState)UnwrapCoreAction(actions[0]).DoCoreAction();
+            var next = UnwrapCoreAction(actions[0]).Sample(rng.Environment);
             _mctsRoot = _reuseTree ? AdvanceMctsRoot(_mctsRoot, 0, (ICoreState)next) : null;
             return next;
         }
@@ -276,11 +291,17 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider
         // Multiple actions — run MCTS to decide.
         if (!_reuseTree || _mctsRoot is null)
             _mctsRoot = new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
+        var previousVisits = _mctsRoot.Rollouts;
         _mcts.RunSimulation(_mctsRoot);
+        SearchVisits += _mctsRoot.Rollouts - previousVisits;
         var bestPath = extractBestPath(_mctsRoot);
 
         // Accumulate prior stats from this decision.
         var logInfo = _mcts.LatestLogInfo();
+        EvaluationFailures += logInfo.leafEvaluationFallbacks + logInfo.leafEvaluationTimeouts
+            + logInfo.leafEvaluationsInvalid + logInfo.leafEvaluationsCancelled;
+        if (logInfo.priorNodesRequested > 0 && _mctsRoot.Priors is null)
+            EvaluationFailures++;
         TotalPriorNodesRequested += logInfo.priorNodesRequested;
         TotalPriorActionsApplied += logInfo.priorActionsApplied;
         TotalPriorActionsRequested += logInfo.priorActionsRequested;
@@ -306,7 +327,7 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider
 
         if (!bestPath.IsEmpty && bestPath.Head < actions.Length)
         {
-            var next = (CatanState)UnwrapCoreAction(actions[bestPath.Head]).DoCoreAction();
+            var next = UnwrapCoreAction(actions[bestPath.Head]).Sample(rng.Environment);
             _mctsRoot = _reuseTree
                 ? AdvanceMctsRoot(_mctsRoot, bestPath.Head, (ICoreState)next)
                 : null;
@@ -364,6 +385,12 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider
 /// </summary>
 internal record BenchmarkGameResult
 {
+    public int Decisions { get; init; }
+    public long SearchVisits { get; init; }
+    public GameAllocation? Allocation { get; init; }
+    public GameOutcome? Outcome { get; init; }
+    public string? SetupFamily { get; init; }
+    public bool IsDraw => Outcome?.Kind == GameOutcome.Draw || Outcome is null && WinnerSeat == 0;
     public required int GameNumber { get; init; }
     public required int Seed { get; init; }
 
@@ -430,6 +457,7 @@ internal record BenchmarkGameResult
 /// </summary>
 internal record BenchmarkStats
 {
+    public required int SeatCount { get; init; }
     public required List<BenchmarkGameResult> Games { get; init; }
     public required int TotalGames { get; init; }
     public required TimeSpan TotalElapsed { get; init; }
@@ -476,20 +504,28 @@ internal class BenchmarkRunner
         _quiet = options.Verbosity is "quiet" or "q";
     }
 
-    public void Run()
+    public int Run()
     {
         var config = ResolveGameConfig();
-        var playerCount = _options.Players.Length;
+        var playerCount = BenchmarkSchedule.Validate(_options);
         var nnUrls = ResolveNnUrls(_options);
         var playerLabels = ResolvePlayerLabels(_options);
+        var serverModelIds = ResolveServerModelIds(_options);
+        var allocation = _options.Allocation;
+        if (allocation is not null && _options.OutputPath is null)
+            throw new InvalidOperationException("Allocated benchmarks require a result file.");
 
         if (playerCount < config.MinPlayers || playerCount > config.MaxPlayers)
         {
             Console.Error.WriteLine(
                 $"Map '{_options.MapConfig ?? "standard"}' requires {config.MinPlayers}-{config.MaxPlayers} players, " +
                 $"but {playerCount} AI(s) were specified.");
-            return;
+            return 2;
         }
+
+        using var modelEvidence = _options.ModelDigests is { } digests
+            ? new BenchmarkModelEvidence(digests) : null;
+        modelEvidence?.Verify();
 
         if (UsesNn(_options.Players))
         {
@@ -501,8 +537,9 @@ internal class BenchmarkRunner
                 {
                     Console.Error.WriteLine($"NN inference server at {url} is not reachable.");
                     DisposeNnClients();
-                    return;
+                    return 2;
                 }
+                client.EnsureCompatibleModelAsync(config.Map.Topology, playerCount).GetAwaiter().GetResult();
             }
         }
 
@@ -517,14 +554,14 @@ internal class BenchmarkRunner
                 {
                     Console.Error.WriteLine($"Game server at {_options.ServerUrl} returned {(int)response.StatusCode}.");
                     DisposeNnClients();
-                    return;
+                    return 2;
                 }
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"Game server at {_options.ServerUrl} is not reachable: {ex.Message}");
                 DisposeNnClients();
-                return;
+                return 2;
             }
         }
 
@@ -559,9 +596,50 @@ internal class BenchmarkRunner
         var gameResults = new ConcurrentBag<BenchmarkGameResult>();
         var failedGames = new ConcurrentBag<(int GameIndex, Exception Error)>();
         var progressLock = new object();
-        var progressPath = _options.OutputPath is not null
+        var progressPath = allocation is null && _options.OutputPath is not null
             ? new FileInfo(_options.OutputPath.FullName + ".progress.json")
             : null;
+        using var attemptStore = allocation is not null
+            ? new BenchmarkAttemptStore(_options.OutputPath!.FullName + ".attempts", new
+            {
+                _options.NumberOfGames,
+                RulesId = GameConfig.RulesId,
+                _options.MapConfig,
+                _options.Players,
+                PlayerLabels = playerLabels,
+                NnUrls = nnUrls,
+                ServerModelIds = serverModelIds,
+                _options.ServerUrl,
+                _options.MaxSimulations,
+                _options.SearchTimeMs,
+                _options.MaxRolloutDepth,
+                FirstGame = allocation[0],
+                _options.SeatSchedule,
+                _options.EvidenceId,
+                _options.ModelDigests,
+                _options.Guidance,
+            })
+            : null;
+        var completedAttempts = new HashSet<int>();
+        if (attemptStore is not null)
+        {
+            foreach (var attempt in attemptStore.ReadAll())
+            {
+                var game = attempt.Allocation;
+                if (game.Attempt < 1 || game.Attempt > allocation!.Length
+                    || allocation[game.Attempt - 1] != game || !completedAttempts.Add(game.Attempt))
+                    throw new InvalidDataException($"Benchmark outcome for {game.GameId} does not match its allocation.");
+                if (attempt.Result is { } result)
+                {
+                    if (_options.SeatSchedule is { } seats
+                        && !result.SeatLabels.SequenceEqual(seats[game.Attempt - 1].Select(index => playerLabels[index])))
+                        throw new InvalidDataException($"Stored seats for {game.GameId} do not match the schedule.");
+                    gameResults.Add(result);
+                }
+                else
+                    failedGames.Add((game.Attempt, new InvalidOperationException(attempt.Error)));
+            }
+        }
         var resumedElapsed = TimeSpan.Zero;
         var attemptOffset = 0;
         if (progressPath is not null && progressPath.Exists)
@@ -594,43 +672,69 @@ internal class BenchmarkRunner
         var totalStopwatch = Stopwatch.StartNew();
         var requestedGames = checked((int)_options.NumberOfGames);
         var failureLimit = Math.Max(1, requestedGames / 2);
+        var availableAttempts = allocation is null ? null : new Queue<int>(Enumerable.Range(0, allocation.Length)
+            .Where(index => !completedAttempts.Contains(index + 1)));
         while (gameResults.Count < requestedGames && failedGames.Count <= failureLimit)
         {
             var missingGames = requestedGames - gameResults.Count;
+            if (availableAttempts is not null)
+                missingGames = Math.Min(missingGames, availableAttempts.Count);
+            if (missingGames == 0)
+                break;
             var roundOffset = attemptOffset;
             attemptOffset += missingGames;
+            var indices = availableAttempts is null
+                ? Enumerable.Range(roundOffset, missingGames).ToArray()
+                : Enumerable.Range(0, missingGames).Select(_ => availableAttempts.Dequeue()).ToArray();
             Parallel.For(0, missingGames, new ParallelOptions
             {
                 MaxDegreeOfParallelism = maxParallelism,
             }, roundIndex =>
             {
-                var gameIndex = roundOffset + roundIndex;
-                var gameSeed = unchecked(_options.Seed + gameIndex);
-                var rng = new Random(gameSeed);
+                var gameIndex = indices[roundIndex];
+                var game = allocation?[gameIndex];
+                var gameSeed = game?.SetupSeed ?? unchecked(_options.Seed + gameIndex);
+                var rng = new CatanGameRandom(gameSeed);
 
                 // Rotate seat assignments to eliminate first-player bias.
                 var rotation = gameIndex % playerCount;
                 var seatAssignment = new AiKind[playerCount];
                 var seatLabels = new string[playerCount];
                 var seatNnUrls = new string[playerCount];
+                var seatModelIds = new string?[playerCount];
                 for (var i = 0; i < playerCount; i++)
                 {
-                    var competitor = (i + rotation) % playerCount;
+                    var competitor = _options.SeatSchedule is { } seats
+                        ? seats[gameIndex][i]
+                        : (i + rotation) % playerCount;
                     seatAssignment[i] = _options.Players[competitor];
                     seatLabels[i] = playerLabels[competitor];
                     seatNnUrls[i] = nnUrls[competitor];
+                    seatModelIds[i] = serverModelIds[competitor];
                 }
 
+                BenchmarkGameResult result;
                 try
                 {
                     var gameStopwatch = Stopwatch.StartNew();
-                    var (winnerSeat, turns, nnRequests, nnStatesEvaluated, priorNodesRequested, priorActionsApplied, priorActionsRequested, priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth) = RunSingleGame(config, rng, seatAssignment, seatNnUrls);
+                    var (outcome, setupFamily, winnerSeat, turns, nnRequests, nnStatesEvaluated,
+                        priorNodesRequested, priorActionsApplied, priorActionsRequested,
+                        priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth,
+                        searchVisits, decisions) = RunSingleGame(config, rng, seatAssignment, seatNnUrls, seatModelIds);
                     gameStopwatch.Stop();
+                    if (_options.SeatSchedule is not null && outcome.Kind is GameOutcome.Timeout or GameOutcome.Invalid)
+                        throw new InvalidOperationException($"Scheduled game ended in {outcome.Kind}.");
+                    modelEvidence?.Verify();
 
                     AiKind? winnerAi = winnerSeat > 0 ? seatAssignment[winnerSeat - 1] : null;
 
-                    var result = new BenchmarkGameResult
+                    result = new BenchmarkGameResult
                     {
+                        Allocation = game,
+                        Outcome = outcome,
+                        SetupFamily = setupFamily,
+                        SearchVisits = searchVisits,
+                        Decisions = decisions,
                         GameNumber = gameIndex + 1,
                         Seed = gameSeed,
                         WinnerAi = winnerAi,
@@ -649,45 +753,47 @@ internal class BenchmarkRunner
                         PriorActionsPerDepth = priorActionsPerDepth,
                         PriorInferencesPerDepth = priorInferencesPerDepth,
                     };
-
-                    gameResults.Add(result);
-
-                    if (progressPath is not null && _options.ProgressInterval > 0)
-                    {
-                        lock (progressLock)
-                        {
-                            var completed = gameResults.Count;
-                            if (completed % _options.ProgressInterval == 0 || completed >= requestedGames)
-                            {
-                                SaveProgress(
-                                    progressPath,
-                                    gameResults,
-                                    failedGames.Count,
-                                    resumedElapsed + totalStopwatch.Elapsed,
-                                    nnUrls,
-                                    playerLabels);
-                            }
-                        }
-                    }
-
-                    if (!_quiet)
-                    {
-                        var winnerLabel = winnerSeat == 0
-                            ? "draw"
-                            : $"P{winnerSeat}({winnerAi})";
-                        Console.WriteLine(
-                            $"Game {gameIndex + 1}: winner={winnerLabel}, turns={turns}, " +
-                            $"{gameStopwatch.Elapsed.TotalSeconds:F1}s");
-                    }
                 }
                 catch (Exception ex)
                 {
+                    if (game is not null)
+                        attemptStore!.Save(game, null, ex.Message);
                     failedGames.Add((gameIndex + 1, ex));
                     if (!_quiet)
+                        Console.Error.WriteLine($"Game {gameIndex + 1}: FAILED — {ex.GetType().Name}: {ex.Message}");
+                    return;
+                }
+
+                if (game is not null)
+                    attemptStore!.Save(game, result, null);
+                gameResults.Add(result);
+
+                if (progressPath is not null && _options.ProgressInterval > 0)
+                {
+                    lock (progressLock)
                     {
-                        Console.Error.WriteLine(
-                            $"Game {gameIndex + 1}: FAILED — {ex.GetType().Name}: {ex.Message}");
+                        var completed = gameResults.Count;
+                        if (completed % _options.ProgressInterval == 0 || completed >= requestedGames)
+                        {
+                            SaveProgress(
+                                progressPath,
+                                gameResults,
+                                failedGames.Count,
+                                resumedElapsed + totalStopwatch.Elapsed,
+                                nnUrls,
+                                playerLabels);
+                        }
                     }
+                }
+
+                if (!_quiet)
+                {
+                    var winnerLabel = result.WinnerSeat == 0
+                        ? result.Outcome?.Kind ?? "draw"
+                        : $"P{result.WinnerSeat}({result.WinnerAi})";
+                    Console.WriteLine(
+                        $"Game {gameIndex + 1}: winner={winnerLabel}, turns={result.Turns}, " +
+                        $"{result.Elapsed.TotalSeconds:F1}s");
                 }
             });
         }
@@ -709,6 +815,7 @@ internal class BenchmarkRunner
             TotalElapsed = resumedElapsed + totalStopwatch.Elapsed,
             PlayerAis = _options.Players,
             PlayerLabels = playerLabels,
+            SeatCount = playerCount,
         };
 
         if (!_quiet)
@@ -716,9 +823,10 @@ internal class BenchmarkRunner
             PrintSummary(stats);
         }
 
-        if (_options.OutputPath is not null)
+        if (_options.OutputPath is not null && completedGames.Count == requestedGames)
         {
-            ExportResults(stats, _options.OutputPath);
+            modelEvidence?.Verify();
+            ExportResults(stats, _options.OutputPath, _options.EvidenceId);
             progressPath?.Delete();
         }
 
@@ -726,11 +834,13 @@ internal class BenchmarkRunner
 
         if (completedGames.Count != requestedGames)
         {
-            throw new InvalidOperationException(
+            var detail = failedGames.TryPeek(out var failure) ? $" First error: {failure.Error.Message}" : "";
+            Console.Error.WriteLine(
                 $"Benchmark completed {completedGames.Count}/{requestedGames} required games after " +
-                $"{failedGames.Count} failed attempt(s). " +
-                $"First error: {failedGames.First().Error.Message}");
+                $"{failedGames.Count} failed attempt(s).{detail}");
+            return 2;
         }
+        return 0;
     }
 
     internal static int ResolveParallelism(BenchmarkOptions options) =>
@@ -796,7 +906,7 @@ internal class BenchmarkRunner
     /// Creates a new player instance for the given AI kind.
     /// A new instance is created per game to allow stateful players (e.g. MCTS tree reuse).
     /// </summary>
-    private IBenchmarkPlayer CreatePlayer(AiKind kind, string nnUrl)
+    private IBenchmarkPlayer CreatePlayer(AiKind kind, string nnUrl, string? modelId, Random searchRandom, int seats)
     {
         var nnClient = _nnClients.GetValueOrDefault(nnUrl);
         MctsPlayer OnePly() => new(
@@ -806,8 +916,8 @@ internal class BenchmarkRunner
                 0,
                 Math.Sqrt(2.0),
                 int.MaxValue,
-                PriorClientPool.Get(nnUrl),
-                CatanStateLeafEvaluatorPool.Get(nnUrl),
+                _options.Guidance == SearchGuidance.ValueOnly ? null : PriorClientPool.Get(nnUrl, includeValues: false),
+                _options.Guidance == SearchGuidance.PriorOnly ? null : CatanStateLeafEvaluatorPool.Get(nnUrl),
                 null,
                 1,
                 32,
@@ -815,8 +925,9 @@ internal class BenchmarkRunner
                 1000,
                 0.3,
                 0.0,
-                null),
-            reuseTree: false);
+                 null),
+             searchRandom,
+             reuseTree: false);
 
         return kind switch
         {
@@ -837,7 +948,7 @@ internal class BenchmarkRunner
                 1000,
                 0.3,
                 0.0,
-                null)),
+                null), searchRandom),
             AiKind.Nn => new NnPlayer(nnClient!),
             AiKind.NnPlacement => new PhaseSwitchingPlayer(
                 new NnPlayer(nnClient!), new GreedyPlayer()),
@@ -853,13 +964,12 @@ internal class BenchmarkRunner
                 OnePly(), new GreedyPlayer()),
             AiKind.NnOnePlyMainGame => new PhaseSwitchingPlayer(
                 new GreedyPlayer(), OnePly()),
-            AiKind.ServerMcts => new ServerPlayer(
-                _options.ServerUrl, "mcts-ai", _options.MapConfig ?? "standard",
-                _options.Players.Length, _options.SearchTimeMs, _options.MaxRolloutDepth),
-            AiKind.ServerMctsNn => new ServerPlayer(
-                _options.ServerUrl, "mcts-nn-ai", _options.MapConfig ?? "standard",
-                _options.Players.Length, _options.SearchTimeMs, _options.MaxRolloutDepth,
-                nnUrl),
+            AiKind.ServerMcts or AiKind.ServerMctsNn => new ServerPlayer(
+                _options.ServerUrl, kind == AiKind.ServerMcts ? "mcts-ai" : "mcts-nn-ai",
+                string.IsNullOrEmpty(_options.MapConfig) ? "standard" : _options.MapConfig,
+                seats, _options.SearchTimeMs, _options.MaxRolloutDepth,
+                _options.MaxSimulations == int.MaxValue ? null : _options.MaxSimulations,
+                modelId, _options.Guidance),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, $"Unknown AI kind: {kind}"),
         };
     }
@@ -876,8 +986,17 @@ internal class BenchmarkRunner
     private static bool UsesNn(AiKind[] players) =>
         players.Any(ai => ai is AiKind.Nn or AiKind.NnPlacement or AiKind.NnMainGame
             or AiKind.NnValue or AiKind.NnValuePlacement or AiKind.NnValueMainGame
-            or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame
-            or AiKind.ServerMctsNn);
+             or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame);
+
+    internal static string?[] ResolveServerModelIds(BenchmarkOptions options)
+    {
+        var configured = options.ServerModelIds is { Length: > 0 } ids ? ids : null;
+        if (configured is not null && configured.Length != options.Players.Length)
+            throw new ArgumentException("serverModelIds must contain one entry per configured AI.");
+        return options.Players.Select((kind, index) => kind == AiKind.ServerMctsNn
+            ? configured?[index] is { Length: > 0 } id ? id : "default"
+            : null).ToArray();
+    }
 
     internal static string[] ResolveNnUrls(BenchmarkOptions options)
     {
@@ -920,16 +1039,21 @@ internal class BenchmarkRunner
         _nnClients.Clear();
     }
 
-    private (int WinnerSeat, int Turns, int NnRequests, int NnStatesEvaluated, int PriorNodesRequested, int PriorActionsApplied, int PriorActionsRequested, int PriorInferencesRequested, Dictionary<int, int>? PriorActionsPerDepth, Dictionary<int, int>? PriorInferencesPerDepth) RunSingleGame(GameConfig config, Random rng, AiKind[] seatAssignment, string[] seatNnUrls)
+    private (GameOutcome Outcome, string SetupFamily, int WinnerSeat, int Turns,
+        int NnRequests, int NnStatesEvaluated, int PriorNodesRequested, int PriorActionsApplied,
+        int PriorActionsRequested, int PriorInferencesRequested, Dictionary<int, int>? PriorActionsPerDepth,
+        Dictionary<int, int>? PriorInferencesPerDepth, long SearchVisits, int Decisions) RunSingleGame(
+        GameConfig config, CatanGameRandom rng, AiKind[] seatAssignment, string[] seatNnUrls, string?[] modelIds)
     {
         var playerCount = seatAssignment.Length;
-        var state = new CatanState(config, playerCount, rng);
+        var state = new CatanState(config, playerCount, rng.Setup);
+        var setupFamily = BoardSymmetry.SetupFamilyId(config.Map.Topology, state.SerializeBoard());
 
         // Build per-player AI instances (1-indexed; index 0 unused).
         var players = new IBenchmarkPlayer[playerCount + 1];
         for (var i = 0; i < playerCount; i++)
         {
-            players[i + 1] = CreatePlayer(seatAssignment[i], seatNnUrls[i]);
+            players[i + 1] = CreatePlayer(seatAssignment[i], seatNnUrls[i], modelIds[i], rng.Search, playerCount);
         }
 
         const int maxTotalActions = 10_000;
@@ -1012,9 +1136,15 @@ internal class BenchmarkRunner
             if (player is IDisposable disposable) disposable.Dispose();
         }
 
-        return (state.WinnerPlayer, state.TurnNumber, nnRequests, nnStatesEvaluated,
+        if (_options.SeatSchedule is not null && players.OfType<IBenchmarkSearchStats>()
+            .Any(player => player.EvaluationFailures > 0))
+            throw new InvalidOperationException("Scheduled game used fallback evaluation or had unprocessed inference.");
+
+        var outcome = GameOutcome.AfterPlay(state, totalActions >= maxTotalActions || state.TurnNumber > 500);
+        var searchVisits = players.OfType<IBenchmarkSearchStats>().Sum(player => player.SearchVisits);
+        return (outcome, setupFamily, state.WinnerPlayer, state.TurnNumber, nnRequests, nnStatesEvaluated,
             priorNodesRequested, priorActionsApplied, priorActionsRequested,
-            priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth);
+            priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth, searchVisits, totalActions);
     }
 
     private static void AddDepthCounts(
@@ -1063,7 +1193,11 @@ internal class BenchmarkRunner
         Console.WriteLine();
         Console.WriteLine("Win rates by AI:");
 
-        var draws = stats.Games.Count(g => g.WinnerLabel is null);
+        var draws = stats.Games.Count(g => g.IsDraw);
+        var timedOut = stats.Games.Count(g => g.Outcome?.Kind == GameOutcome.Timeout);
+        var invalid = stats.Games.Count(g => g.Outcome?.Kind == GameOutcome.Invalid);
+        if (timedOut + invalid > 0)
+            Console.WriteLine($"  Timeouts: {timedOut}; invalid: {invalid}");
 
         foreach (var label in stats.PlayerLabels)
         {
@@ -1081,7 +1215,7 @@ internal class BenchmarkRunner
         // Per-seat win rates to verify rotation eliminates positional bias.
         Console.WriteLine();
         Console.WriteLine("Win rates by seat (should be roughly equal with rotation):");
-        var playerCount = stats.PlayerAis.Length;
+        var playerCount = stats.SeatCount;
         for (var seat = 1; seat <= playerCount; seat++)
         {
             var seatWins = stats.Games.Count(g => g.WinnerSeat == seat);
@@ -1155,7 +1289,7 @@ internal class BenchmarkRunner
         }
     }
 
-    private static void ExportResults(BenchmarkStats stats, FileInfo outputPath)
+    private static void ExportResults(BenchmarkStats stats, FileInfo outputPath, string? evidenceId)
     {
         var jsonOptions = new JsonSerializerOptions
         {
@@ -1166,6 +1300,8 @@ internal class BenchmarkRunner
 
         var output = new
         {
+            rulesId = GameConfig.RulesId,
+            evidenceId,
             aiKinds = stats.PlayerAis.Select(AiKindNames.Format).ToArray(),
             playerLabels = stats.PlayerLabels,
             totalGames = stats.TotalGames,
@@ -1173,24 +1309,33 @@ internal class BenchmarkRunner
             winRates = stats.PlayerLabels.Select((label, index) =>
             {
                 var wins = stats.Games.Count(g => g.WinnerLabel == label);
-                var rate = stats.TotalGames > 0 ? (double)wins / stats.TotalGames : 0.0;
+                var appearances = stats.Games.Count(g => g.SeatLabels.Contains(label));
+                var rate = appearances > 0 ? (double)wins / appearances : 0.0;
                 return new
                 {
                     ai = AiKindNames.Format(stats.PlayerAis[index]),
                     label,
                     wins,
+                    gamesPlayed = appearances,
                     rate = Math.Round(rate, 4),
                     confidence95Margin = Math.Round(
-                        BenchmarkConfidence.Wald95Margin(rate, stats.TotalGames), 6),
+                        BenchmarkConfidence.Wald95Margin(rate, appearances), 6),
                     worstCaseConfidence95Margin = Math.Round(
-                        BenchmarkConfidence.WorstCaseWald95Margin(stats.TotalGames), 6),
+                        BenchmarkConfidence.WorstCaseWald95Margin(appearances), 6),
                 };
             }).ToArray(),
-            draws = stats.Games.Count(g => g.WinnerAi is null),
+            draws = stats.Games.Count(g => g.IsDraw),
+            timeouts = stats.Games.Count(g => g.Outcome?.Kind == GameOutcome.Timeout),
+            invalidGames = stats.Games.Count(g => g.Outcome?.Kind == GameOutcome.Invalid),
             games = stats.Games.Select(g => new
             {
                 game = g.GameNumber,
                 seed = g.Seed,
+                allocation = g.Allocation,
+                outcome = g.Outcome,
+                searchVisits = g.SearchVisits,
+                decisions = g.Decisions,
+                setupFamily = g.SetupFamily,
                 seatAssignment = g.SeatAssignment.Select(AiKindNames.Format).ToArray(),
                 seatLabels = g.SeatLabels,
                 winnerAi = g.WinnerAi is { } winner ? AiKindNames.Format(winner) : null,
