@@ -13,7 +13,9 @@ for neural priors during simulation.
 
 ```text
 pipeline/data/genN/*.json
+pipeline/data/.allocation.sqlite3
 pipeline/models/genN.pt
+pipeline/models/genN.pt.manifest.json
 pipeline/results/genN/{benchmark}.json
 ```
 
@@ -23,6 +25,10 @@ Set `gen0Milestones` to cumulative counts such as
 `[200, 400, 600, 800, 1000]`. One shared `data/gen0` directory is extended only
 by the games missing from the next target. Each milestone trains a separate
 model from scratch on all accumulated games and runs the full benchmark suite.
+Each milestone adds a full training and benchmark run to the budget. Keep the
+allocation database with the data: it records the run and setup seed for each
+attempt. An interruption can retry an unrecorded attempt with the same ID;
+recorded rejections consume their IDs. Milestones keep the accepted-game prefix.
 
 Models and results are stored under `models/bootstrap/{games}` and
 `results/bootstrap/{games}`. The pipeline writes `bootstrap-summary.json` and
@@ -41,6 +47,16 @@ The JSON config accepts `//` comments. See
 The top-level model fields are `mapConfig`, `gameConfig`, and `modelConfig`; there
 are no model-type, architecture, placement-model, or training-mode selectors.
 
+### Small CPU check and mini pilot
+
+To check the real CLI, train and serve commands on CPU, run `dotnet build -c Release`
+and `python scripts/cpu_smoke.py` with the Python package and `serve` extras installed.
+The [mini pilot recipe](plan/RepositoryReviewExecution.md#pilot-recipe) uses 100
+accepted games per generation and a separate seat-balanced arena. Use fresh run
+directories, FP32 on loopback, and disable milestones, benchmarks, baselines and
+promotion for its two generations. The simulation defaults are Dirichlet alpha
+`0.3`, mix `0.25`, and visit temperature `1` for the first `30` searched moves.
+
 ## Training
 
 The `train` section controls epochs, patience, batch size, learning rate, data
@@ -48,6 +64,17 @@ splits, replay generations, value blending, victory-point sampling, and value an
 policy loss weights. Training always consumes full-state samples and always
 optimizes both heads. Checkpoints require version 5 and architecture
 `catan_policy_value_v1`.
+
+Set `train.validationGames` to provision a frozen validation suite from its own
+allocation. It replaces `valSplit` for model selection and is reused unchanged
+across replay windows. Setup-family IDs are canonical under the board rotations;
+the controller rejects observed cross-split family overlaps. The training log
+and checkpoint manifest include actual game and sample counts.
+
+`train.valueTargetMode` is `blend` by default. `terminal-only` uses realized
+game outcomes and exact solved values; it skips timeout rows without either.
+Epoch stats report stage-level policy loss, legal top-1, pre-mask legal mass,
+sample throughput and value Brier score against the observed terminal outcomes.
 
 ## Serving
 
@@ -70,6 +97,15 @@ the window; fractional millisecond values are supported.
 dynamic batch shapes, then performs a one-state warmup before the health endpoint
 becomes available. Startup can take several minutes on the first compilation.
 
+`GET /metadata` identifies the checkpoint digest, architecture, presets and
+precision actually loaded by Python. The pipeline checks this on startup.
+Gimbur.Server is a separate loopback action service: configure model IDs on the
+server with `InferenceModels__<id>=http://127.0.0.1:8000`. For the default ID,
+use `InferenceModels__default`; custom lineups can set `serverModelIds` in their
+benchmark config. The controller supplies IDs for the inference processes it starts.
+Neural MCTS benchmarks and action requests accept `guidanceMode` (`combined`,
+`prior-only`, or `value-only`). The mode is part of the promotion evidence.
+
 The optional `monitoring` section starts a pipeline-managed resource monitor for
 each simulation, training, and benchmark subprocess. It writes append-only CSV
 records for utilization over each configured interval, including system/process
@@ -80,15 +116,32 @@ column is an ISO-8601 UTC timestamp and each file includes a stable header row.
 
 ## Promotion And Benchmarks
 
-Promotion remains optional. Generation 0 bootstraps the champion; later
-challengers may be tested against greedy and the current champion using direct
-and MCTS benchmark gates. Draws count as half a win. Failed gates may append
-additional self-play games and retrain up to `maxRetries`.
+Promotion remains optional. Generation 0 bootstraps the champion. The direct
+and hybrid gates then compare candidates on frozen matched boards:
 
-Promotion gates accept explicit `minimumScoreVsGreedy` and
-`minimumScoreVsChampion` values in `[0,1]`, allowing promotion below 50% when
-desired. If omitted, the legacy requirement remains
-`0.5 + minimumImprovementVs...`.
+- At two seats, each board is played with both seat assignments. The candidate's
+  score is compared with 50%.
+- At three or four seats, `opponents` lists one frozen AI kind per non-focal
+  seat. Repeated kinds receive distinct labels. Candidate and incumbent each
+  play every focal seat against the same ordered opponents, and the order
+  changes across board blocks. A draw gives each seat `1/N`.
+- `games` is the confirmatory game count **per lineup** and must be divisible
+  by 2 at two seats or by `2 × N` at larger tables. An optional positive
+  `developmentGames` reserves a separate screen with the same block rules.
+- The incumbent comparison requires at least a two-point gain and a positive
+  one-sided 95% lower bound from 10,000 board bootstrap samples. Additional
+  comparisons share the resampled boards and use a Bonferroni correction.
+  Timeouts, invalid games and detected fallback evaluations fail the suite.
+
+Match manifests include resolved seats, paired seeds, model identities and search
+budgets. Completed evidence is checksummed; a changed model or configuration
+requires a new suite rather than reusing the old results. A failed gate retains
+the incumbent; `maxRetries` can schedule another candidate on fresh allocations.
+
+`python scripts/arena_smoke.py --preset small_3p --output /path/to/new-run`
+reproduces a failed gate with two identical models. Use `standard_4p` for the
+four-seat version. Both preserve the incumbent, test partial-result resume,
+and reject changed weights at the same URL.
 
 Normal benchmarks run after training and write one result per configured entry.
 `summary.json` and `progress.png` track results across generations. Baseline
@@ -100,9 +153,44 @@ checkpoint recovery remain supported.
 Without `--start-gen`, the pipeline resumes at the first generation missing any
 of these markers:
 
-1. `data/genN/` contains the configured number of accepted JSON games.
-2. `models/genN.pt` exists.
+1. The simulation manifest under `data/genN/.manifests/` verifies the accepted
+   game files and recorded allocation for the configured target.
+2. `models/genN.pt` matches its training completion manifest.
 3. Every configured benchmark result exists.
 
 Use `--start-gen N` to override detection or `--chart-only` to regenerate the
-progress chart from existing results.
+progress chart from existing results. Keep legacy exports in a separate directory
+if you need to inspect them; unverified files cannot complete a new run.
+
+## Rules reference
+
+For `catan-finite-bank-discard-v1`, the independent reference is the
+[2025 CATAN base-game rulebook](https://catan.com/sites/default/files/2025-03/CN3081%20CATAN%E2%80%93The%20Game%20Rulebook%20secure%20%281%29.pdf)
+and the [base-game FAQ](https://catan.com/faq/basegame). The Standard fixtures
+check production shortages, discard rounding and threshold equality, interrupted
+roads and incumbent ties, and victory on the player's own turn.
+
+Mini and Small deliberately scale thresholds and supply. All presets omit
+negotiated trading and serialize full information. Discards are resolved clockwise
+starting with the roller; each resource choice stays private in the TUI. The
+simulator's Year of Plenty takes the last available card if only one remains.
+Runner timeouts are reported separately from rule outcomes.
+
+## Workload calibration
+
+Before expanding a qualified run, use its representative simulator and benchmark
+configs with the Release CLI. Use fresh profiler directories, separate from the
+training and confirmatory allocations:
+
+```sh
+dotnet build -c Release
+python scripts/profile_workload.py simulate --config simulation.json --seed 42 --output profile-sim
+python scripts/profile_workload.py benchmark --config benchmark.json --seed 43 --output profile-arena
+```
+
+The profiler defaults to 100 games each at concurrency 1, 4, 8 and 16, skipping
+concurrency levels above the host's available CPUs. For neural work, provide
+`--inference-url` and `--warm-state` (a serialized state for that model). The
+profiles record accepted games/hour, actual visits, bytes/game, sampled memory
+peaks and before/after inference diagnostics. Pass `--training-stats` to add the
+latest sample throughput from an epoch's `stats.jsonl`.

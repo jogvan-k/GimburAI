@@ -383,7 +383,44 @@ Changes:
 
 ### Implementation
 
-The rotation is implemented in `python/gimbur_nn/tokenizer.py` as `rotate_player_state()`. The inference server's `/state/predict-player` endpoint applies rotation automatically: callers send the original (unrotated) compact state together with the target player number, and the server handles the rest.
+The rotation is implemented by `StateTokenizer` in `python/gimbur_nn/state_tokenizer.py`.
+Send states in their original seat order; Python canonicalizes each state around its
+own acting seat. Exported MCTS utilities and winner IDs use absolute seat order.
+
+| Python endpoint | Input and output order |
+| --- | --- |
+| `POST /state/predict` | A `states` array. Returns complete actor-relative policy and value vectors in input order. |
+| `POST /state/predict-player` | A `states` array and one 1-based absolute target in `players` per state. Returns the scalar at `(target − actor) mod N` in the actor-relative vector. |
+| `POST /state/prior-enqueue` | Requests contain `id`, `parent_state`, actor-relative `legal_policy_indices`, and `priority`. The acknowledgement lists accepted and rejected IDs. |
+| `POST /state/prior-collect` | Returns the requested action priors in supplied legal-index order and actor-relative values. Send the same `client_id` query value as at enqueue; `prior-cancel` and `prior-flush` also use this scope. |
+| `POST /state/leaf-predict` | Requests contain `id`, `states`, and `priority`. Returns actor-relative value vectors in the order of each request's states. |
+| `POST /state/leaf-enqueue`, `leaf-collect`, `leaf-cancel` | Asynchronous form of leaf prediction. Use the same `client_id` for the queue, result collection, and cancellation. |
+| `GET /health`, `/metadata`, `/diagnostics` | No state input. Report availability, loaded checkpoint identity, and inference counters, respectively. |
+
+The separate C# `POST /choose-action` endpoint uses the pipe-delimited state and
+returns a legal action identifier. The caller samples actual chance outcomes.
+Neural mode selects a configured `modelId` on the loopback action service.
+Action requests use `rulesId: "catan-finite-bank-discard-v1"`. New exports and
+checkpoints carry this rules identity; earlier replay remains readable for diagnosis.
+
+At stage `d` (choose a discard), the current seat is the discarding player.
+The five pending-action tokens encode the discard count's low base-32 digit,
+saved turn-owner seat, high digit, `_`, and the dev-card-played flag. Canonicalization
+rotates both seat IDs. `DiscardResource:<resource>` uses the resource policy slots.
+The bank is derived from the preset's supply and all player hands.
+
+The Python serving metadata identifies `catan-state-14-v1`, `complete-policy-v1`,
+the expected token and policy widths and the model's map/seat preset. C# checks
+these before using a neural peer. The wire state does not preserve the displayed
+turn number or last dice roll; actual roll events are available in game exports.
+
+To regenerate and compare the wire fixtures:
+
+```sh
+export GIMBUR_WIRE_FIXTURES=/path/to/new-fixtures
+dotnet test tests/Gimbur.Rules.Tests/Gimbur.Rules.Tests.csproj --filter FullyQualifiedName~ConstructedStages
+python scripts/verify_wire_fixtures.py "$GIMBUR_WIRE_FIXTURES"
+```
 
 # Token Counts
 
@@ -392,19 +429,19 @@ Compact form: strip all `/` and `|` separators from the human-readable form. The
 ## Game State
 
 ```
-(3*T) + P + 1 + 2 + 2 + (2*V) + E + (5*N) + (1*N) + (5*N) + 5 + 2 + 5 + 1
-= (3*T + 2*V + E + P + 5) + 11*N + 13
+(3*T) + P + 1 + 2 + 2 + (2*V) + E + (5*N) + (1*N) + (5*N) + 5 + 5 + 5 + 1
+= (3*T + 2*V + E + P + 5) + 11*N + 16
 ```
 
-The constant 5 = robber(1) + current-turn(2) + awards(2). The trailing 13 = new dev cards (5), resolution state (2), remaining deck (5), and winner (1).
+The constant 5 = robber(1) + current-turn(2) + awards(2). The trailing 16 = new dev cards (5), resolution state (5), remaining deck (5), and winner (1).
 
 ## Summary
 
 | Map | Players | Game State |
 |-----|---------|------------|
-| Mini (T=7, V=24, E=30, P=6) | 2 | 138 |
-| Small (T=10, V=32, E=41, P=6) | 2 | 174 |
-| Small (T=10, V=32, E=41, P=6) | 3 | 185 |
-| Standard (T=19, V=54, E=72, P=9) | 2 | 279 |
-| Standard (T=19, V=54, E=72, P=9) | 3 | 290 |
-| Standard (T=19, V=54, E=72, P=9) | 4 | 301 |
+| Mini (T=7, V=24, E=30, P=6) | 2 | 148 |
+| Small (T=10, V=32, E=41, P=6) | 2 | 184 |
+| Small (T=10, V=32, E=41, P=6) | 3 | 195 |
+| Standard (T=19, V=54, E=72, P=9) | 2 | 289 |
+| Standard (T=19, V=54, E=72, P=9) | 3 | 300 |
+| Standard (T=19, V=54, E=72, P=9) | 4 | 311 |

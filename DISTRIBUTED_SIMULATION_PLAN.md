@@ -5,6 +5,11 @@
 Proposed implementation plan for review. This document does not imply that the
 architecture or Azure costs have been approved.
 
+Local prerequisites are tracked in the [repository review execution plan](docs/plan/RepositoryReviewExecution.md):
+persisted allocation (A1), bounded inference (A6), simulation and training evidence
+(B1), benchmark identity (C5), capacity measurements (D1), and action-service
+admission (S1).
+
 ## Objective
 
 Extend the existing self-play pipeline so its simulation step can run across the

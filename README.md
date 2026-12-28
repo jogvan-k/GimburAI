@@ -143,9 +143,15 @@ python -m gimbur_nn.train \
   --epochs 30
 ```
 
-Supported game configurations are `mini_2p`, `small_2p`, `small_3p`,
-`standard_2p`, `standard_3p`, and `standard_4p`. Model presets are `small`,
-`medium`, and `large`.
+| Component | Supported configurations |
+| --- | --- |
+| Python model and tokenizer | `mini_2p`, `small_2p`, `small_3p`, `standard_2p`, `standard_3p`, `standard_4p` |
+| C# simulator | Mini: 2 seats; Small: 2–3 seats; Standard: 3–4 seats |
+| Promotion | Matched schedules support two to four seats. No preset has passed the full strength qualification gate. |
+
+Model presets are `small`, `medium`, and `large`. The current model and search
+see the full game state, including other players' hidden cards. Bank and port
+trading are implemented; negotiated player-to-player trading is unavailable.
 
 ### Serve A Model
 
@@ -158,8 +164,8 @@ python -m gimbur_nn.serve \
   --port 8000
 ```
 
-The server exposes direct policy/value prediction, asynchronous MCTS prior
-collection, batched leaf evaluation, health, and diagnostics endpoints. Model
+The Python server exposes direct policy/value prediction, asynchronous MCTS prior
+collection, batched leaf evaluation, health, checkpoint metadata, and diagnostics. Model
 checkpoints use architecture `catan_policy_value_v1` and checkpoint version 5.
 
 ### Run The Self-Play Pipeline
@@ -224,15 +230,8 @@ port layout.
 
 ## Current Limitations
 
-- The finite resource-card bank is not represented, so bank shortages and exact
-  resource conservation are not enforced.
-- Discards after a seven are selected by a deterministic heuristic rather than by
-  each player.
-- Longest Road can remain stale when an opponent settlement splits a route.
-- Kjarni infers generic terminal outcomes from the active player rather than an
-  explicit terminal result contract.
-- Catan chance sampling and MCTS rollout randomness are not fully controlled by
-  the exported game seed.
+- Timed searches can finish different numbers of simulations across runs. Use
+  fixed visits and controlled inference when checking seed reproducibility.
 - Full-state serialization is suitable for current model input but is not a
   lossless persistence format for every diagnostic field.
 - There is no transposition table or thread-safe parallel shared-tree search.

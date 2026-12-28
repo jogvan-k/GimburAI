@@ -4,7 +4,9 @@
 - `src/` holds production code:
   - `Kjarni` — F# library implementing the core Monte Carlo Tree Search (MCTS) game-playing engine for multiplayer board games.
   - `Gimbur` (assembly name `Gimbur.Core`) — C# library containing Catan game rules, board topology, and the `ICoreState`/`ICoreAction` adapter layer that bridges to the Kjarni MCTS engine. Rules types live under the `Gimbur.Rules` namespace.
-  - `Gimbur.Cli` — C# CLI application for simulation and interactive play.
+  - `Gimbur.Cli` — C# CLI application for simulation and benchmarking.
+  - `Gimbur.Server` — loopback HTTP action service for MCTS and configured inference model IDs.
+  - `Gimbur.Tui` — terminal UI for interactive play on Mini, Small and Standard.
 - `tests/` contains automated tests:
   - `Kjarni.Tests` — exercises the MCTS engine.
   - `Gimbur.Rules.Tests` — exercises board topology, setup, and game rules.
@@ -23,8 +25,9 @@
 - Directory structure:
   - `Rules/Types/` — small enum and struct types: `ResourceType.cs`, `PortType.cs`, `DevCardType.cs`, `BuildingType.cs`, `TurnStage.cs`, `HexCoord.cs`, `VertexOccupancy.cs`, `EdgeOccupancy.cs`.
   - `Rules/Board/` — board-related classes: `BoardTopology.cs`, `Board.cs`, `BoardSetup.cs`, `MapConfig.cs`.
-  - `Rules/GameConfig.cs` — game-level configuration (supply limits, victory conditions, costs, dev card pool). Defines `Standard` and `Mini` presets.
+  - `Rules/GameConfig.cs` — game-level configuration (supply limits, victory conditions, costs, dev card pool). Defines `Mini`, `Small` and `Standard` presets.
   - `GameState.cs` — Kjarni adapter layer (namespace `Gimbur`), implements `ICoreState`/`ICoreAction`.
+  - `CatanStateSerializer.cs` and `CatanPolicySerializer.cs` — current full-state encoding and policy indices. See `docs/state-action-serialization.md`.
 - All rules files share the `Gimbur.Rules` namespace regardless of subfolder.
 - Build artifacts land under `src/Gimbur/bin/` and `src/Gimbur/obj/`.
 
@@ -34,10 +37,7 @@
 - `tests/Kjarni.Tests/TestTypes.fs` provides support types shared across the test modules.
 - `tests/Kjarni.Tests/program.fs` is the entry point for running the test project.
 - Project file: `tests/Gimbur.Rules.Tests/Gimbur.Rules.Tests.csproj`.
-- Test files: `BoardTopologyTests.cs`, `BoardSetupTests.cs`, `BoardTests.cs`, `TypeTests.cs`, `GameConfigTests.cs`.
-
-## Future Projects
-- A future `Gimbur` project will provide Settlers of Catan rules and a CLI for simulating games powered by the `Kjarni` engine. Expect corresponding tests under `tests/Gimbur.Tests/` when more test areas are introduced.
+- Test areas include board setup and topology, action mechanics, state and policy serialization, simulation export and allocation, benchmarks, and inference clients.
 
 ## Python Project (gimbur-nn)
 - Lives under `python/` with package `gimbur_nn`.
@@ -57,6 +57,8 @@
 - Tests live under `python/tests/` using pytest:
   - `test_tokenizer.py` — tests full-state tokenization and the complete action vocabulary.
   - `test_data_loader.py` — tests for data loading, sample expansion, and dataset construction.
+  - `test_pipeline.py`, `test_train_checkpoint.py`, and `test_serve.py` — pipeline resume, training checkpoints, and serving contracts.
+- `scripts/cpu_smoke.py` — end-to-end CPU smoke run via the Release CLI, trainer and inference server.
 - Style: Python 3.11+, `from __future__ import annotations`, ruff for formatting/linting.
 
 ## Build/Test Commands

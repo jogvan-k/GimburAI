@@ -2,6 +2,10 @@
 
 Integrate GimburAI as a third-party client bot in [JSettlers2](https://github.com/jdmonin/JSettlers2) for benchmarking against JSettlers' built-in bots.
 
+Qualification is tracked in [E4 of the repository review execution plan](RepositoryReviewExecution.md#e-qualify-fair-play).
+Freeze the rules and fixtures under C7 first, meet S1 before network use, and
+validate the information-access and trading variant under E1–E3 as applicable.
+
 ## Overview
 
 The integration consists of three components:

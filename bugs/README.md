@@ -8,14 +8,14 @@ This directory contains findings from a static review of Kjarni, Gimbur, the CLI
 
 ## High
 
-- [BUG-002: Replay generation window is truncated to the newest generation](BUG-002-replay-window-truncated.md)
+- [BUG-002: Replay generation window is truncated to the newest generation](BUG-002-replay-window-truncated.md) — resolved. `_step_train` passes newest-to-oldest replay inputs and `_load_training_games` retains a bounded share from each. Verified at `1c5d46f` and after the review changes by [`test_load_training_games_balances_generation_inputs`](../python/tests/test_train_games.py).
 - [BUG-003: MCTS infers terminal outcomes from PlayerTurn](BUG-003-terminal-outcome-contract.md)
 - [BUG-004: The resource bank is not modeled](BUG-004-resource-bank-missing.md)
 - [BUG-005: Seven discards are automatic rather than player decisions](BUG-005-seven-discard-choice.md)
 - [BUG-006: Settlements do not recalculate Longest Road](BUG-006-longest-road-settlement-split.md)
 - [BUG-007: Runtime chance ignores the per-game seed](BUG-007-runtime-rng-not-seeded.md)
 - [BUG-008: State serialization fails for counts above 31](BUG-008-count-serialization-overflow.md)
-- [BUG-009: Exact value samples with zero policy visits are discarded](BUG-009-exact-value-samples-dropped.md)
+- [BUG-009: Exact value samples with zero policy visits are discarded](BUG-009-exact-value-samples-dropped.md) — resolved. `_process_game` retains exact value rows with zero policy mass, and `masked_soft_target_cross_entropy` skips those rows. Verified at `1c5d46f` and after the review changes by [`test_exact_value_with_zero_visit_action_keeps_value_only_sample`](../python/tests/test_data_loader.py).
 - [BUG-010: Solved terminal edges can starve unresolved actions](BUG-010-terminal-edge-starvation.md)
 - [BUG-011: Inference results are not isolated by client](BUG-011-prior-results-cross-client.md)
 - [BUG-012: Inference backpressure silently strands requests](BUG-012-prior-backpressure-strands-requests.md)
@@ -54,3 +54,5 @@ This directory contains findings from a static review of Kjarni, Gimbur, the CLI
 - [BUG-037: Server action names are incomplete](BUG-037-server-action-names.md)
 - [BUG-040: Inference state length validation is inconsistent](BUG-040-inference-state-length-validation.md)
 - [BUG-041: Placement export reads dense priors in the wrong index space](BUG-041-placement-dense-prior-index.md)
+
+Open findings remain in the backlog. The [execution plan](../docs/plan/RepositoryReviewExecution.md) maps findings to acceptance gates and the [execution log](../ExecutionLog.md) records verification in the current worktree.
