@@ -31,6 +31,8 @@ import json
 import math
 import random
 import statistics
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,6 +46,26 @@ if TYPE_CHECKING:
 
 _STRIP = str.maketrans("", "", "|/")
 
+SampleGroup = tuple[int, str, int]
+
+
+@dataclass
+class SampleCounts:
+    games_before: Counter[SampleGroup] = field(default_factory=Counter)
+    states_before: Counter[SampleGroup] = field(default_factory=Counter)
+    games_after: Counter[SampleGroup] = field(default_factory=Counter)
+    samples_after: Counter[SampleGroup] = field(default_factory=Counter)
+
+    def report(self) -> list[dict]:
+        return [
+            {
+                "generation": key[0], "stage": key[1], "seat": key[2],
+                "gamesBefore": self.games_before[key], "statesBefore": self.states_before[key],
+                "gamesAfter": self.games_after[key], "samplesAfter": self.samples_after[key],
+            }
+            for key in sorted(self.states_before)
+        ]
+
 
 def _compact(human_readable: str) -> str:
     """Strip ``|`` and ``/`` separators to produce the compact form."""
@@ -54,11 +76,24 @@ def _normalize_wins(wins: list[float], player_count: int) -> torch.Tensor | None
     """Normalize valid MCTS wins to a player distribution."""
     if len(wins) != player_count:
         return None
-    target = torch.tensor(wins, dtype=torch.float32).clamp_min(0)
+    target = torch.tensor(wins, dtype=torch.float64)
+    if target.shape != (player_count,) or not torch.isfinite(target).all() or (target < 0).any():
+        raise ValueError("MCTS wins must be finite nonnegative counts in absolute seat order")
     total = target.sum()
+    if not torch.isfinite(total):
+        raise ValueError("MCTS wins sum must be finite")
     if total <= 0:
         return None
-    return target / total
+    return (target / total).float()
+
+
+def _value_distribution(values: list[float], player_count: int) -> torch.Tensor:
+    target = torch.tensor(values, dtype=torch.float64)
+    if target.shape != (player_count,) or not torch.isfinite(target).all():
+        raise ValueError("value distribution must have one finite entry per seat")
+    if (target < 0).any() or (target > 1).any() or abs(target.sum().item() - 1.0) > 1e-6:
+        raise ValueError("value distribution entries must be in [0, 1] and sum to one")
+    return target.float()
 
 
 def _value_target(
@@ -66,14 +101,15 @@ def _value_target(
     winner: object,
     player_count: int,
     mcts_value_weight: float,
+    *,
+    terminal_target: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Blend MCTS evidence and a valid 1-based terminal winner."""
     if not 0.0 <= mcts_value_weight <= 1.0:
         raise ValueError("mcts_value_weight must be between 0 and 1")
 
     mcts_target = _normalize_wins(wins, player_count)
-    terminal_target = None
-    if isinstance(winner, int) and not isinstance(winner, bool) and 1 <= winner <= player_count:
+    if terminal_target is None and type(winner) is int and 1 <= winner <= player_count:
         terminal_target = torch.zeros(player_count, dtype=torch.float32)
         terminal_target[winner - 1] = 1.0
 
@@ -209,6 +245,14 @@ def load_games(path: str | Path | list[str | Path]) -> list[dict]:
 
     games: list[dict] = []
 
+    def add_game(game: object, source: Path) -> None:
+        if not isinstance(game, dict):
+            raise ValueError(f"expected a game object in {source}")
+        version = game.get("version", 1)
+        if type(version) is not int or version != 1:
+            raise ValueError(f"unsupported game export schema {version!r} in {source}")
+        games.append(game)
+
     # Load JSONL files (one game per line).
     for f in jsonl_files:
         with f.open() as fh:
@@ -216,13 +260,17 @@ def load_games(path: str | Path | list[str | Path]) -> list[dict]:
                 line = line.strip()
                 if not line:
                     continue
-                games.append(json.loads(line))
+                add_game(json.loads(line), f)
 
     # Load per-game JSON files (one game per file).
     for f in json_files:
         with f.open() as fh:
-            games.append(json.load(fh))
+            add_game(json.load(fh), f)
 
+    if p.is_dir() and games and all("acceptedIndex" in game for game in games):
+        # A gen-0 milestone is a prefix of the accepted games, regardless of
+        # dispatch order or when earlier, interrupted attempts finish.
+        games.sort(key=lambda game: game["acceptedIndex"])
     return games
 
 
@@ -284,6 +332,9 @@ def expand_games(
     mcts_value_weight_end: float = 0.1,
     victory_point_sampling_statistic: str = "median",
     victory_point_sampling_upper_percentage: float = 0.10,
+    counts: SampleCounts | None = None,
+    terminal_values_only: bool = False,
+    terminal_labels: list[torch.Tensor] | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Expand games into acting-player-canonical policy/value samples.
 
@@ -305,7 +356,15 @@ def expand_games(
         victory_point_sampling_statistic,
         victory_point_sampling_upper_percentage,
     )
-    for game, state_entries in zip(games, selected_entries):
+    for game, state_entries in zip(games, selected_entries, strict=True):
+        generation = (game.get("allocation") or {}).get("generation", -1)
+        sampled: Counter[SampleGroup] = Counter()
+        if counts is not None:
+            original = Counter(
+                (generation, state["stage"], state["playerTurn"]) for state in game["states"]
+            )
+            counts.states_before.update(original)
+            counts.games_before.update(original.keys())
         _process_game(
             game,
             cfg,
@@ -315,7 +374,14 @@ def expand_games(
             mcts_value_weight_start,
             mcts_value_weight_end,
             state_entries,
+            generation,
+            sampled if counts is not None else None,
+            terminal_values_only,
+            terminal_labels,
         )
+        if counts is not None:
+            counts.samples_after.update(sampled)
+            counts.games_after.update(sampled.keys())
     return samples
 
 
@@ -328,43 +394,83 @@ def _process_game(
     mcts_value_weight_start: float,
     mcts_value_weight_end: float,
     state_entries: list[dict],
+    generation: int,
+    sampled: Counter[SampleGroup] | None,
+    terminal_values_only: bool,
+    terminal_labels: list[torch.Tensor] | None,
 ) -> None:
     """Expand one game record into training samples."""
     board_serialized: str = game["board"]["serialized"]
     board_permutations: list[str] = game["board"]["permutations"]
+    winner = game.get("winner")
+    outcome = game.get("outcome")
+    terminal_target = None
+    if outcome is not None:
+        kind = outcome["kind"]
+        if kind == "invalid":
+            raise ValueError("invalid game cannot supply training targets")
+        if kind in {"win", "draw"}:
+            terminal_target = _value_distribution(outcome["utilities"], n_players)
+            if kind == "win" and (type(winner) is not int or not 1 <= winner <= n_players
+                                  or terminal_target[winner - 1].item() != 1.0):
+                raise ValueError("terminal utilities disagree with the declared winner")
+            if kind == "draw" and winner != 0:
+                raise ValueError("draw cannot declare a winner")
+        elif kind != "timeout" or winner != 0 or outcome.get("utilities") is not None:
+            raise ValueError("invalid game outcome metadata")
+
+    final_target = _value_target([], winner, n_players, 0.0, terminal_target=terminal_target)
+    final_by_seat = None
+    if terminal_labels is not None:
+        final_by_seat = [
+            rotate_player_target(final_target, seat)
+            if final_target is not None else torch.full((n_players,), float("nan"))
+            for seat in range(1, n_players + 1)
+        ]
 
     for state_entry in state_entries:
         exact_value = state_entry.get("valueTarget")
-        wins: list[float] = exact_value or state_entry.get("wins") or []
+        wins: list[float] = state_entry.get("wins") or []
+        if wins and len(wins) != n_players:
+            raise ValueError("MCTS wins must have one entry per seat")
         state_serialized: str = state_entry["serializedState"]
         state_permutations: list[str] = state_entry["permutations"]
 
         # Identity combo + one combo per symmetry permutation.
         board_variants = [board_serialized, *board_permutations]
         state_variants = [state_serialized, *state_permutations]
+        if len(board_variants) != len(state_variants):
+            raise ValueError("board and decision state have different symmetry counts")
 
-        weight = (
-            1.0
-            if exact_value is not None
-            else _scheduled_mcts_value_weight(
+        if exact_value is not None:
+            target = _value_distribution(exact_value, n_players)
+        elif terminal_values_only:
+            target = final_target
+        else:
+            weight = _scheduled_mcts_value_weight(
                 state_entry["turnNumber"],
                 game.get("turns", 0),
                 mcts_value_weight_start,
                 mcts_value_weight_end,
             )
-        )
-        target = _value_target(wins, game.get("winner"), n_players, weight)
+            target = _value_target(wins, winner, n_players, weight, terminal_target=terminal_target)
         if target is None:
             continue
         actions = state_entry.get("actions", [])
-        visits = [max(0, int(action.get("visits", 0))) for action in actions]
+        visits = [action.get("visits", 0) for action in actions]
+        if any(type(count) is not int or count < 0 for count in visits):
+            raise ValueError("action visits must be nonnegative integers")
         total_visits = sum(visits)
         player_turn = int(state_entry["playerTurn"])
         rotated_target = rotate_player_target(target, player_turn)
 
-        for variant_idx, (board_str, state_str) in enumerate(zip(board_variants, state_variants)):
+        for variant_idx, (board_str, state_str) in enumerate(
+            zip(board_variants, state_variants, strict=True)
+        ):
             # Reconstruct full human-readable form, then compact.
             full_hr = board_str + "|" + state_str
+            if tokenizer.acting_player(full_hr) != player_turn:
+                raise ValueError("exported acting seat differs from its serialized state")
             compact = _compact(full_hr)
             rotated = tokenizer.rotate_player_state(compact, player_turn)
             token_ids = tokenizer.tokenize(rotated)
@@ -378,11 +484,22 @@ def _process_game(
                         else action["permutations"][variant_idx - 1]
                     )
                     policy_index = tokenizer.action_policy_index(action_identifier, player_turn)
+                    wire_indices = action.get("permutationPolicyIndices")
+                    wire_index = (
+                        action.get("policyIndex") if variant_idx == 0
+                        else wire_indices[variant_idx - 1] if wire_indices is not None else None
+                    )
+                    if wire_index is not None and wire_index != policy_index:
+                        raise ValueError("exported policy index differs from the action identifier")
                     tokenizer.validate_stage_policy_index(state_entry["stage"], policy_index)
                     legal_indices.append(policy_index)
                     policy[policy_index] += visit_count / total_visits
             legal_mask = tokenizer.stage_legal_mask(state_entry["stage"], legal_indices)
             samples.append((token_ids, rotated_target, policy, legal_mask))
+            if terminal_labels is not None and final_by_seat is not None:
+                terminal_labels.append(final_by_seat[player_turn - 1])
+        if sampled is not None:
+            sampled[(generation, state_entry["stage"], player_turn)] += len(state_variants)
 
 
 # ── Legacy convenience (used by tests) ───────────────────────────────
@@ -423,8 +540,12 @@ class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
         mcts_value_weight_end: float = 0.1,
         victory_point_sampling_statistic: str = "median",
         victory_point_sampling_upper_percentage: float = 0.10,
+        terminal_values_only: bool = False,
+        include_terminal_labels: bool = False,
     ) -> None:
         tok = StateTokenizer(cfg)
+        self.sample_counts = SampleCounts()
+        self._terminal_labels: list[torch.Tensor] | None = [] if include_terminal_labels else None
         raw = expand_games(
             games,
             cfg,
@@ -433,6 +554,9 @@ class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
             mcts_value_weight_end=mcts_value_weight_end,
             victory_point_sampling_statistic=victory_point_sampling_statistic,
             victory_point_sampling_upper_percentage=victory_point_sampling_upper_percentage,
+            counts=self.sample_counts,
+            terminal_values_only=terminal_values_only,
+            terminal_labels=self._terminal_labels,
         )
         self._tokens = [sample[0] for sample in raw]
         self._value_targets = [sample[1] for sample in raw]
@@ -443,9 +567,12 @@ class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
         return len(self._tokens)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
-        return (
+        sample = (
             self._tokens[idx],
             self._value_targets[idx],
             self._policy_targets[idx],
             self._legal_masks[idx],
         )
+        if self._terminal_labels is not None:
+            return (*sample, self._terminal_labels[idx])
+        return sample

@@ -28,10 +28,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field, fields, replace
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
+
+from .allocation import GameAllocation, register_setup_families, reserve_games
+from .arena import ArenaLineup, plan_arena, score_arena
+from .artifacts import inspect_simulation, json_digest, sha256_file, source_digest, verify_files
+from .artifacts import write_json_atomic as _write_json_atomic
+from .game_config import RULES_ID
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -75,11 +81,12 @@ class SimulateConfig:
 class TrainConfig:
     """Parameters for ``python -m gimbur_nn.train``."""
 
-    epochs: int = 0
+    epochs: int = 30
     patience: int = 5
     batch_size: int = 64
     lr: float = 1e-4
     val_split: float = 0.1
+    validation_games: int = 0
     test_split: float = 0.0
     log_interval: int = 50
     checkpoint_dir: bool = True
@@ -90,6 +97,7 @@ class TrainConfig:
     policy_loss_weight: float = 1.0
     mcts_value_weight_start: float = 0.9
     mcts_value_weight_end: float = 0.1
+    value_target_mode: str = "blend"
     victory_point_sampling_statistic: str = "median"
     victory_point_sampling_upper_percentage: float = 0.10
 
@@ -127,6 +135,7 @@ class GimburServerConfig:
     port: int = 5123
     host: str = "127.0.0.1"
     dotnet_project: str = "src/Gimbur.Server"
+    inference_models: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -152,12 +161,16 @@ class PromotionGateConfig:
     enabled: bool = True
     compare_with_greedy: bool = True
     games: int = 10_000
-    ai: str = "nn-placement-state"
+    ai: str = "nn"
+    opponents: list[str] = field(default_factory=list)
+    development_games: int = 0
+    guidance_mode: str = "combined"
     minimum_improvement_vs_greedy: float = 0.0
     minimum_improvement_vs_champion: float = 0.0
     minimum_score_vs_greedy: float | None = None
     minimum_score_vs_champion: float | None = None
     search_time_ms: int | None = None
+    max_simulations: int | None = None
     parallelism: int | None = None
     progress_interval: int = 10
 
@@ -173,7 +186,7 @@ class PromotionConfig:
     hybrid: PromotionGateConfig = field(
         default_factory=lambda: PromotionGateConfig(
             games=1_000,
-            ai="nn-mcts-placement-state",
+            ai="server-mcts-nn",
             search_time_ms=1_000,
         )
     )
@@ -196,6 +209,7 @@ class BaselineBenchmarkConfig:
     search_time_ms: int | None = None
     progress_interval: int = 10
     server_prior_mode: str | None = None
+    nn_url: str | None = None
 
 
 @dataclass
@@ -375,9 +389,31 @@ def _validate_promotion_config(cfg: PipelineConfig) -> None:
         raise ValueError("Promotion additional games and retry count must be non-negative.")
     if cfg.serve.port >= 65535:
         raise ValueError("Promotion requires serve.port + 1 for the champion server.")
+    seats = cfg.simulate.players
+    supported = {"mini": (2,), "small": (2, 3), "standard": (3, 4)}
+    if (seats not in supported.get(cfg.map_config, ())
+        or cfg.game_config != f"{cfg.map_config}_{seats}p"):
+        raise ValueError("Promotion map, model preset and simulator seat count must agree.")
+    block_size = 2 if seats == 2 else 2 * seats
+    enabled = 0
     for name, gate in (("direct", promotion.direct), ("hybrid", promotion.hybrid)):
-        if gate.enabled and gate.games <= 0:
-            raise ValueError(f"Promotion {name} gate games must be positive.")
+        if not gate.enabled:
+            continue
+        enabled += 1
+        if (gate.games <= 0 or gate.games % block_size
+            or gate.development_games < 0 or gate.development_games % block_size):
+            raise ValueError(f"Promotion {name} requires whole {block_size}-game blocks.")
+        if gate.opponents and (
+            seats == 2 or len(gate.opponents) != seats - 1
+            or set(gate.opponents) - {"random", "greedy", "mcts", "server-mcts"}
+        ):
+            raise ValueError(f"Promotion {name} has an invalid multiplayer opponent lineup.")
+        if gate.ai not in {"nn", "nn-value", "nn-one-ply", "server-mcts-nn"}:
+            raise ValueError(f"Promotion {name} must compare model-backed competitors.")
+        if gate.guidance_mode not in {"combined", "prior-only", "value-only"}:
+            raise ValueError(f"Promotion {name} has an unsupported guidance mode.")
+        if gate.guidance_mode != "combined" and gate.ai not in {"nn-one-ply", "server-mcts-nn"}:
+            raise ValueError(f"Promotion {name} guidance modes require neural MCTS.")
         if gate.minimum_improvement_vs_greedy < -0.5:
             raise ValueError(f"Promotion {name} greedy improvement is below -0.5.")
         if gate.minimum_improvement_vs_champion < -0.5:
@@ -390,6 +426,8 @@ def _validate_promotion_config(cfg: PipelineConfig) -> None:
                 raise ValueError(
                     f"Promotion {name} minimum score versus {opponent} must be in [0, 1]."
                 )
+    if not enabled:
+        raise ValueError("Promotion requires at least one enabled gate.")
 
 
 def _to_camel(snake: str) -> str:
@@ -429,6 +467,32 @@ def _load_section(cls: type, data: dict[str, Any]) -> Any:
 
 def _data_path(cfg: PipelineConfig, gen: int) -> Path:
     return Path(cfg.data_dir) / f"gen{gen}"
+
+
+def _allocate(
+    cfg: PipelineConfig, split: str, gen: int, scope: str, count: int
+) -> list[GameAllocation]:
+    return reserve_games(
+        Path(cfg.data_dir) / ".allocation.sqlite3",
+        cfg.seed,
+        split,
+        gen,
+        scope,
+        count,
+        include_previously_reserved=True,
+    )
+
+
+def _record_game_families(cfg: PipelineConfig, split: str, games: Iterable[dict]) -> None:
+    families = {game["setupFamily"] for game in games if game.get("setupFamily")}
+    if families:
+        register_setup_families(Path(cfg.data_dir) / ".allocation.sqlite3", split, families)
+
+
+def _allocate_benchmark(
+    cfg: PipelineConfig, gen: int, scope: str, games: int
+) -> list[GameAllocation]:
+    return _allocate(cfg, "development-arena", gen, scope, games + max(1, games // 2) + 1)
 
 
 def _model_path(cfg: PipelineConfig, gen: int) -> Path:
@@ -496,14 +560,6 @@ def _promotion_generation_path(cfg: PipelineConfig, gen: int) -> Path:
     return Path(cfg.results_dir) / "promotion" / f"gen{gen}" / "generation.json"
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as handle:
-        handle.write(json.dumps(data, indent=2) + "\n")
-        temporary = Path(handle.name)
-    os.replace(temporary, path)
-
-
 def _load_champion(cfg: PipelineConfig) -> dict[str, Any] | None:
     path = _champion_manifest_path(cfg)
     return json.loads(path.read_text()) if path.is_file() else None
@@ -528,7 +584,7 @@ def _write_config(cfg: PipelineConfig, name: str, data: dict[str, Any]) -> Path:
     config_dir = _config_dir(cfg)
     config_dir.mkdir(parents=True, exist_ok=True)
     path = config_dir / f"{name}.json"
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    _write_json_atomic(path, data)
     return path
 
 
@@ -545,16 +601,61 @@ def _simulation_complete(cfg: PipelineConfig, gen: int) -> bool:
     """
     if cfg.skip_until_gen is not None and gen < cfg.skip_until_gen:
         return True
-    sim = cfg.simulate
     data_dir = _data_path(cfg, gen)
-    if not data_dir.is_dir():
-        return False
-    return _count_json_files(data_dir) >= sim.games
+    target = cfg.gen0_games if gen == 0 and cfg.gen0_games is not None else cfg.simulate.games
+    manifest = verify_files(_simulation_manifest(data_dir, target), data_dir)
+    return (
+        manifest is not None
+        and manifest.get("rulesId") == RULES_ID
+        and manifest.get("acceptedGames") == target
+        and _count_json_files(data_dir) == target
+    )
 
 
 def _training_complete(cfg: PipelineConfig, gen: int) -> bool:
-    """True if the generation's model checkpoint exists."""
-    return _model_path(cfg, gen).is_file()
+    """True if the generation's checkpoint matches its published manifest."""
+    return _verified_training(_model_path(cfg, gen), cfg)
+
+
+def _simulation_manifest(directory: Path, games: int) -> Path:
+    return directory / ".manifests" / f"simulation-{games}.json"
+
+
+def _training_manifest(model: Path) -> Path:
+    return model.with_suffix(model.suffix + ".manifest.json")
+
+
+def _verified_training(model: Path, cfg: PipelineConfig) -> bool:
+    manifest = verify_files(_training_manifest(model), model.parent)
+    return bool(
+        manifest and manifest.get("architecture") == "catan_policy_value_v1"
+        and manifest.get("rulesId") == RULES_ID
+        and manifest.get("gameConfig") == cfg.game_config
+        and manifest.get("modelConfig") == cfg.model_config
+        and manifest.get("checkpointVersion") == 5
+        and [record["path"] for record in manifest["files"]] == [model.name]
+    )
+
+
+def _publish_verified_model(source: Path, destination: Path, cfg: PipelineConfig) -> None:
+    manifest = verify_files(_training_manifest(source), source.parent)
+    if manifest is None or not _verified_training(source, cfg):
+        raise RuntimeError(f"Cannot publish unverified model {source}.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            with source.open("rb") as model:
+                shutil.copyfileobj(model, handle)
+        if sha256_file(temporary) != manifest["files"][0]["sha256"]:
+            raise RuntimeError(f"Model changed while publishing {source}.")
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    manifest["files"][0]["path"] = destination.name
+    _write_json_atomic(_training_manifest(destination), manifest)
 
 
 def _benchmark_complete(cfg: PipelineConfig, gen: int) -> bool:
@@ -563,11 +664,90 @@ def _benchmark_complete(cfg: PipelineConfig, gen: int) -> bool:
     When *phase* is given, only benchmarks matching that phase are
     checked.  Otherwise all benchmarks are checked.
     """
-    return all(
-        _results_path(cfg, gen, _precision_benchmark_name(cfg, bench.name, precision)).is_file()
-        for bench in cfg.benchmarks
-        for precision in cfg.inference.benchmark_precisions
-    )
+    try:
+        for bench in cfg.benchmarks:
+            for precision in cfg.inference.benchmark_precisions:
+                name = _precision_benchmark_name(cfg, bench.name, precision)
+                path = _results_path(cfg, gen, name)
+                digest = None
+                if _uses_model(bench.ai):
+                    digest = sha256_file(_precision_model_path(_model_path(cfg, gen), precision))
+                details = _benchmark_details(cfg, bench, precision, digest)
+                if _verified_benchmark(path, details) is None:
+                    return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def _read_benchmark(path: Path) -> dict[str, Any]:
+    result = json.loads(path.read_text())
+    if not isinstance(result, dict) or result.get("rulesId") != RULES_ID:
+        raise ValueError(f"incompatible benchmark rules at {path}; expected {RULES_ID}")
+    return result
+
+
+def _uses_model(ais: list[str]) -> bool:
+    return any(ai.startswith("nn") or ai == "server-mcts-nn" for ai in ais)
+
+
+def _benchmark_details(
+    cfg: PipelineConfig, bench: BenchmarkConfig | BaselineBenchmarkConfig,
+    precision: str, digest: str | None,
+) -> dict:
+    return {
+        "configuration": asdict(bench), "map": cfg.map_config, "gameConfig": cfg.game_config,
+        "precision": precision, "checkpointSha256": digest,
+    }
+
+
+def _benchmark_sidecar(path: Path, suffix: str) -> Path:
+    return path.with_suffix(f"{path.suffix}.{suffix}.json")
+
+
+def _verified_benchmark(path: Path, details: dict) -> dict | None:
+    completion = _benchmark_sidecar(path, "complete")
+    if not completion.exists():
+        return None
+    manifest = json.loads(_benchmark_sidecar(path, "manifest").read_text())
+    recorded = json.loads(completion.read_text())
+    result = _read_benchmark(path)
+    evidence_id = json_digest(manifest)
+    if (manifest.get("details") != details or recorded.get("evidenceId") != evidence_id
+        or result.get("evidenceId") != evidence_id or recorded.get("sha256") != sha256_file(path)):
+        raise ValueError(f"benchmark evidence changed at {path}")
+    root = Path(manifest["sourceRoot"])
+    if not root.is_dir() or manifest.get("sourceSha256") != source_digest(root):
+        raise ValueError(f"benchmark source identity changed at {path}")
+    return result
+
+
+def _freeze_benchmark(path: Path, settings: dict, details: dict, root: Path) -> str:
+    manifest_path = _benchmark_sidecar(path, "manifest")
+    manifest = {
+        "version": 1, "rulesId": RULES_ID, "sourceSha256": source_digest(root),
+        "sourceRoot": str(root.resolve()),
+        "details": details, "settings": settings,
+    }
+    evidence_id = json_digest(manifest)
+    if manifest_path.exists():
+        if json_digest(json.loads(manifest_path.read_text())) != evidence_id:
+            raise ValueError(f"benchmark evidence changed at {path}")
+    else:
+        if path.exists():
+            raise ValueError(f"benchmark output has no evidence manifest at {path}")
+        _write_json_atomic(manifest_path, manifest)
+    return evidence_id
+
+
+def _complete_benchmark(path: Path, evidence_id: str) -> dict:
+    result = _read_benchmark(path)
+    if result.get("evidenceId") != evidence_id:
+        raise ValueError(f"benchmark result belongs to different evidence at {path}")
+    _write_json_atomic(_benchmark_sidecar(path, "complete"), {
+        "evidenceId": evidence_id, "sha256": sha256_file(path),
+    })
+    return result
 
 
 def _precision_benchmark_name(cfg: PipelineConfig, name: str, precision: str) -> str:
@@ -715,6 +895,7 @@ class _ServerProcess:
                 args.append("--compile-model")
             args.extend(["--model", str(model_path), "--model-config", model_config])
 
+        expected_digest = sha256_file(model_path)
         print(f"\n--- Starting inference server: {' '.join(args)}")
         self._proc = subprocess.Popen(args, cwd=cwd)
 
@@ -722,6 +903,18 @@ class _ServerProcess:
         url = f"http://{serve_cfg.host}:{serve_cfg.port}/health"
         try:
             self._wait_for_health(url, timeout=300 if serve_cfg.compile_model else 60)
+            import urllib.request
+
+            metadata_url = url.removesuffix("/health") + "/metadata"
+            with urllib.request.urlopen(metadata_url, timeout=2) as resp:
+                identity = json.load(resp)
+            if (
+                identity.get("checkpoint_sha256") != expected_digest
+                or identity.get("rules_id") != RULES_ID
+                or identity.get("game_config") != game_config
+                or identity.get("model_config") != model_config
+            ):
+                raise RuntimeError("Inference service loaded a different model artifact.")
         except Exception:
             self.stop()
             raise
@@ -742,14 +935,7 @@ class _ServerProcess:
 
     @staticmethod
     def _check_port_available(host: str, port: int) -> None:
-        """Ensure no other process is listening on host:port.
-
-        If the port is occupied (typically by a leftover inference server
-        or Gimbur.Server from a previous pipeline run that was killed
-        before its cleanup ran), attempt to identify and terminate the
-        offending process automatically. Raises only if the port is still
-        in use after the cleanup attempt.
-        """
+        """Refuse to start if the requested listen address is already in use."""
         import socket
 
         def _is_in_use() -> bool:
@@ -760,99 +946,7 @@ class _ServerProcess:
         if not _is_in_use():
             return
 
-        # Try to find and kill the process holding the port.
-        pids = _ServerProcess._pids_listening_on(port)
-        if pids:
-            print(
-                f"--- Port {port} on {host} is in use by PID(s) {pids}; "
-                f"sending SIGTERM (leftover from a previous run)."
-            )
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    print(f"--- WARN: no permission to kill PID {pid}.")
-            # Give them a chance to exit gracefully, then escalate.
-            for _ in range(20):  # up to ~5s
-                time.sleep(0.25)
-                if not _is_in_use():
-                    print(f"--- Port {port} freed.")
-                    return
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            for _ in range(8):  # up to ~2s
-                time.sleep(0.25)
-                if not _is_in_use():
-                    print(f"--- Port {port} freed (SIGKILL).")
-                    return
-
-        raise RuntimeError(
-            f"Port {port} on {host} is already in use and could not be "
-            f"freed automatically. Kill the owning process and retry."
-        )
-
-    @staticmethod
-    def _pids_listening_on(port: int) -> list[int]:
-        """Return PIDs listening on TCP ``port`` using ss/lsof/fuser.
-
-        Returns an empty list if no tool is available or no process is
-        found.
-        """
-        # Try `ss` first (usually available on modern Linux distros).
-        try:
-            out = subprocess.run(
-                ["ss", "-lptn", f"sport = :{port}"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            pids: set[int] = set()
-            for line in out.stdout.splitlines():
-                # Lines look like: ... users:(("python",pid=12345,fd=7))
-                for token in line.split("pid=")[1:]:
-                    digits = ""
-                    for ch in token:
-                        if ch.isdigit():
-                            digits += ch
-                        else:
-                            break
-                    if digits:
-                        pids.add(int(digits))
-            if pids:
-                return sorted(pids)
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
-        # Fall back to `lsof`.
-        try:
-            out = subprocess.run(
-                ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            return sorted({int(s) for s in out.stdout.split() if s.isdigit()})
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
-        # Fall back to `fuser`.
-        try:
-            out = subprocess.run(
-                ["fuser", "-n", "tcp", str(port)],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            return sorted({int(s) for s in out.stdout.split() if s.isdigit()})
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
-        return []
+        raise RuntimeError(f"Port {port} on {host} is already in use.")
 
     def _wait_for_health(self, url: str, timeout: float) -> None:
         """Poll the /health endpoint until the server is ready."""
@@ -932,6 +1026,7 @@ class _GimburServerProcess:
         *,
         gimbur_server_cfg: GimburServerConfig,
         cwd: Path | None = None,
+        inference_models: dict[str, str] | None = None,
     ) -> None:
         if self._proc is not None:
             self.stop()
@@ -952,9 +1047,11 @@ class _GimburServerProcess:
             f"http://{host}:{port}",
         ]
         print(f"\n--- Starting Gimbur.Server: {' '.join(args)}")
+        models = gimbur_server_cfg.inference_models | (inference_models or {})
         self._proc = subprocess.Popen(
             args,
             cwd=cwd,
+            env=os.environ | {f"InferenceModels__{model}": url for model, url in models.items()},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -1039,22 +1136,12 @@ def _step_simulate(
     nn_url: str | None,
     sim_override: SimulateConfig | None = None,
     target_games_override: int | None = None,
-    seed_offset: int = 0,
     config_suffix: str = "",
+    split: str = "training",
 ) -> None:
-    """Run self-play simulation for a generation.
-
-    Uses ``--export-format json`` so each game is written to its own
-    ``.json`` file in the generation data directory.  When
-    ``oversample > 1.0``, requests more games than needed and monitors
-    the output folder, terminating the CLI once the target game count
-    is reached.  This avoids blocking on long-tail slow games.
-
-    On resume, counts existing ``.json`` files and only requests the
-    remaining games needed to reach the target.
-    """
+    """Reserve a cumulative attempt pool and let the runner resume by game identity."""
     _reload_config(cfg)
-    out_dir = _data_path(cfg, gen)
+    out_dir = _data_path(cfg, gen) if split == "training" else Path(cfg.data_dir) / "validation"
     out_dir.mkdir(parents=True, exist_ok=True)
     simulation_precision = (
         cfg.inference.simulation_precision if nn_url is not None else "non-neural"
@@ -1077,26 +1164,29 @@ def _step_simulate(
         precision_marker.write_text(simulation_precision + "\n")
 
     # Skip if this generation is below the skip threshold.
-    if cfg.skip_until_gen is not None and gen < cfg.skip_until_gen:
+    if split == "training" and cfg.skip_until_gen is not None and gen < cfg.skip_until_gen:
         print(f"  Simulate: gen {gen} < skipUntilGen {cfg.skip_until_gen}, skipping.")
         return
 
     sim = sim_override or cfg.simulate
     configured_games = cfg.gen0_games if gen == 0 and cfg.gen0_games is not None else sim.games
     target_games = target_games_override or configured_games
-    if existing >= target_games:
-        print(f"  Simulate: {existing}/{target_games} games already exist, skipping.")
+    manifest_path = _simulation_manifest(out_dir, target_games)
+    if manifest_path.exists():
+        if verify_files(manifest_path, out_dir) is None:
+            raise RuntimeError(f"simulation artifacts no longer match {manifest_path}")
+        print(f"  Simulate: verified {target_games} {split} games, skipping.")
         return
-
-    remaining = target_games - existing
-    requested_games = math.ceil(remaining * max(sim.oversample, 1.0))
-    existing_discard_reason = _discard_stop_reason(out_dir, sim)
-    if existing_discard_reason is not None:
-        raise RuntimeError(f"Simulation discard policy already exceeded: {existing_discard_reason}")
+    stop_reason = _discard_stop_reason(out_dir, sim)
+    if stop_reason is not None:
+        raise RuntimeError(f"Simulation discard policy already exceeded: {stop_reason}")
+    attempts = math.ceil(target_games * max(sim.oversample, 1.0)) + sim.max_discarded_games
 
     # Build config JSON for gimbur simulate.
     sim_config: dict[str, Any] = {
-        "games": requested_games,
+        "games": target_games,
+        "oversample": max(sim.oversample, 1.0),
+        "allocation": _allocate(cfg, split, gen, "self-play", attempts),
         "players": sim.players,
         "mapConfig": cfg.map_config,
         "export": str(out_dir),
@@ -1130,12 +1220,32 @@ def _step_simulate(
         sim_config["noSymmetries"] = True
     if sim.verbosity:
         sim_config["verbosity"] = sim.verbosity
-    if cfg.seed is not None:
-        sim_config["seed"] = cfg.seed + gen + seed_offset
     if nn_url is not None:
         sim_config["prior"] = True
         sim_config["nnUrl"] = nn_url
     sim_config["exportType"] = "GameState"
+    teacher: dict[str, Any] = {"kind": "greedy" if sim_config["greedyPrior"] else "unassisted"}
+    if nn_url is not None:
+        import urllib.request
+
+        with urllib.request.urlopen(nn_url.rstrip("/") + "/metadata", timeout=2) as response:
+            teacher = json.load(response)
+        if not teacher.get("checkpoint_sha256") or teacher.get("precision") != simulation_precision:
+            raise RuntimeError("inference metadata does not identify the simulation teacher")
+
+    context = {
+        "gameConfig": cfg.game_config,
+        "teacher": teacher,
+        "sourceSha256": source_digest(project_root),
+        "settings": {key: value for key, value in sim_config.items()
+                     if key not in {"games", "allocation", "nnUrl"}},
+    }
+    context_path = out_dir / ".simulation-context"
+    if context_path.is_file():
+        if json.loads(context_path.read_text()) != context:
+            raise RuntimeError(f"simulation context changed at {out_dir}")
+    else:
+        _write_json_atomic(context_path, context)
 
     config_path = _write_config(cfg, f"simulate_gen{gen}{config_suffix}", sim_config)
 
@@ -1150,12 +1260,7 @@ def _step_simulate(
         str(config_path),
     ]
 
-    label = f"Gen {gen}: Simulate ({remaining} remaining of {target_games} games"
-    if existing > 0:
-        label += f", {existing} already done"
-    if requested_games > remaining:
-        label += f", requesting {requested_games} with oversample={sim.oversample}"
-    label += ")"
+    label = f"Gen {gen}: Simulate {split} (target {target_games} games, {existing} local files)"
 
     print(f"\n{'=' * 60}")
     print(f"  {label}")
@@ -1163,73 +1268,22 @@ def _step_simulate(
     print(f"  config: {config_path}")
     print(f"{'=' * 60}\n", flush=True)
 
-    if requested_games <= remaining:
-        # No oversampling — just run and wait.
-        monitor = _MonitorProcess(cfg, f"gen{gen}-simulate", nn_url)
-        try:
-            result = subprocess.run(args, cwd=project_root, stderr=subprocess.PIPE, text=True)
-        finally:
-            monitor.stop()
-        if result.returncode != 0:
-            stderr_msg = result.stderr.strip() if result.stderr else ""
-            detail = f"{label} failed with exit code {result.returncode}"
-            if stderr_msg:
-                detail += f"\nstderr:\n{stderr_msg}"
-            raise RuntimeError(detail)
-        return
-
-    # Oversample mode: launch as a background process and monitor the folder.
-    proc = subprocess.Popen(
-        args,
-        cwd=project_root,
-        # Do not buffer stderr in a pipe: the simulation is monitored while it
-        # runs, so an undrained pipe could fill and deadlock the child process.
-        stderr=None,
-        start_new_session=True,
-    )
     monitor = _MonitorProcess(cfg, f"gen{gen}-simulate", nn_url)
     try:
-        while proc.poll() is None:
-            count = _count_json_files(out_dir)
-            discard_reason = _discard_stop_reason(out_dir, sim)
-            if discard_reason is not None:
-                print(f"  Simulation discard policy exceeded: {discard_reason}")
-                os.killpg(proc.pid, signal.SIGINT)
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                raise RuntimeError(f"{label} stopped: {discard_reason}")
-            if count >= target_games:
-                print(
-                    f"  Target reached: {count}/{target_games} games. Terminating simulation early."
-                )
-                os.killpg(proc.pid, signal.SIGINT)
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                return
-            time.sleep(1.0)
-
-        # Process exited on its own — check exit code.
-        if proc.returncode != 0:
-            raise RuntimeError(f"{label} failed with exit code {proc.returncode}")
-
-        # Verify we got enough games even though process exited normally.
-        count = _count_json_files(out_dir)
-        if count < target_games:
-            print(f"  WARNING: Simulation finished but only produced {count}/{target_games} games.")
-    except BaseException:
-        # Ensure subprocess is cleaned up on any error (including KeyboardInterrupt).
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        raise
+        result = subprocess.run(args, cwd=project_root, stderr=subprocess.PIPE, text=True)
     finally:
         monitor.stop()
+    if result.returncode != 0:
+        stderr_msg = result.stderr.strip() if result.stderr else ""
+        detail = f"{label} failed with exit code {result.returncode}"
+        if stderr_msg:
+            detail += f"\nstderr:\n{stderr_msg}"
+        raise RuntimeError(detail)
+    manifest, families = inspect_simulation(
+        out_dir, sim_config["allocation"], target_games, cfg.map_config, sim.players
+    )
+    register_setup_families(Path(cfg.data_dir) / ".allocation.sqlite3", split, families)
+    _write_json_atomic(manifest_path, manifest | context)
 
 
 def _count_json_files(directory: Path) -> int:
@@ -1286,10 +1340,13 @@ def _step_train(
         and any(checkpoint_dir.glob("epoch_*.pt"))
         and not (checkpoint_dir / "training_complete").is_file()
     )
-    if out_path.is_file() and not interrupted:
+    context_path = out_path.with_suffix(out_path.suffix + ".training-context.json")
+    if _verified_training(out_path, cfg):
         print(f"  Train: Model already exists at {out_path}, skipping.")
         _ensure_inference_artifacts(cfg, out_path, project_root)
         return
+    if out_path.is_file() and not interrupted and not context_path.is_file():
+        raise RuntimeError(f"Training artifact {out_path} has no valid completion manifest.")
 
     replay_start = max(0, gen - max(1, tr.replay_generations) + 1)
     data_paths = [_data_path(cfg, replay_gen) for replay_gen in range(gen, replay_start - 1, -1)]
@@ -1312,6 +1369,7 @@ def _step_train(
         "policyLossWeight": tr.policy_loss_weight,
         "mctsValueWeightStart": tr.mcts_value_weight_start,
         "mctsValueWeightEnd": tr.mcts_value_weight_end,
+        "valueTargetMode": tr.value_target_mode,
         "victoryPointSamplingStatistic": tr.victory_point_sampling_statistic,
         "victoryPointSamplingUpperPercentage": tr.victory_point_sampling_upper_percentage,
         "checkpointRetention": tr.checkpoint_retention,
@@ -1321,9 +1379,33 @@ def _step_train(
         if gen == 0 and cfg.gen0_games is not None
         else cfg.simulate.games,
     }
+    if cfg.seed is not None:
+        train_config["seed"] = cfg.seed
+    if tr.validation_games > 0:
+        validation_dir = Path(cfg.data_dir) / "validation"
+        validation_sim = replace(cfg.simulate, root_dirichlet_epsilon=0.0, visit_temperature=0.0)
+        frozen_config = {
+            "games": tr.validation_games, "map": cfg.map_config, "gameConfig": cfg.game_config,
+            "simulation": asdict(validation_sim),
+        }
+        frozen_path = validation_dir / ".frozen-config"
+        if frozen_path.is_file():
+            if json.loads(frozen_path.read_text()) != frozen_config:
+                raise RuntimeError("cannot change the configuration of a frozen validation suite")
+        else:
+            _write_json_atomic(frozen_path, frozen_config)
+        _step_simulate(
+            cfg, 0, project_root, None, validation_sim, tr.validation_games,
+            config_suffix="_validation", split="validation",
+        )
+        if _count_json_files(validation_dir) != tr.validation_games:
+            raise RuntimeError("frozen validation suite has a different number of games")
+        train_config["validationData"] = str(validation_dir)
     # Enable per-epoch checkpointing if configured.
     if checkpoint_dir is not None:
         train_config["checkpointDir"] = str(checkpoint_dir)
+    train_config["completionManifest"] = str(_training_manifest(out_path))
+    train_config["sourceSha256"] = source_digest(project_root)
 
     # Resume from previous generation's model if available.
     if interrupted:
@@ -1334,6 +1416,13 @@ def _step_train(
         prev_model = _model_path(cfg, gen - 1)
         if prev_model.exists():
             train_config["resume"] = str(prev_model)
+
+    context = {key: value for key, value in train_config.items() if key != "resume"}
+    if context_path.exists():
+        if json.loads(context_path.read_text()) != context:
+            raise RuntimeError(f"Training context changed at {out_path}.")
+    else:
+        _write_json_atomic(context_path, context)
 
     config_path = _write_config(cfg, f"train_gen{gen}{config_suffix}", train_config)
 
@@ -1346,6 +1435,8 @@ def _step_train(
     ]
 
     _run(args, label=f"Gen {gen}: Train", cwd=project_root, monitor_cfg=cfg)
+    if not _verified_training(out_path, cfg):
+        raise RuntimeError(f"Trainer did not publish a verified checkpoint at {out_path}.")
     _ensure_inference_artifacts(cfg, out_path, project_root)
 
 
@@ -1365,6 +1456,8 @@ def _step_benchmark(
     Skips individual benchmarks whose result files already exist (resume).
     """
     _reload_config(cfg)
+    import urllib.request
+
     gen_results: dict[str, Any] = {}
 
     benchmarks = list(cfg.benchmarks)
@@ -1387,6 +1480,7 @@ def _step_benchmark(
                 gimbur_server.start(
                     gimbur_server_cfg=cfg.gimbur_server,
                     cwd=project_root,
+                    inference_models={"pipeline": nn_url},
                 )
                 started_game_server = True
             result_name = _precision_benchmark_name(cfg, bench.name, precision)
@@ -1397,16 +1491,6 @@ def _step_benchmark(
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
 
-            # If results already exist, load and skip.
-            if out_path.is_file():
-                print(f"  Benchmark '{result_name}': results already exist, skipping.")
-                gen_results[result_name] = json.loads(out_path.read_text())
-                if all_results is not None:
-                    all_results.setdefault(gen, {})[result_name] = gen_results[result_name]
-                    _save_summary(cfg, all_results)
-                    _save_progress_chart(cfg, all_results)
-                continue
-
             # Build config JSON for benchmark.
             bench_config: dict[str, Any] = {
                 "games": bench.games,
@@ -1416,20 +1500,50 @@ def _step_benchmark(
                 "nnUrl": nn_url,
                 "verbosity": "quiet",
             }
-            if cfg.seed is not None:
-                bench_config["seed"] = cfg.seed + gen * 1000
+            config_name = config_prefix or f"benchmark_gen{gen}"
+            bench_config["allocation"] = _allocate_benchmark(
+                cfg, gen, f"{config_name}_{result_name}", bench.games
+            )
             if bench.search_time_ms is not None:
                 bench_config["searchTimeMs"] = bench.search_time_ms
+            else:
+                bench_config["searchTimeMs"] = 1000
+            bench_config["maxSimulations"] = 2**31 - 1
+            bench_config["maxRolloutDepth"] = 500
             if any(ai in _SERVER_AI_KINDS for ai in bench.ai):
                 gs = cfg.gimbur_server
                 bench_config["serverUrl"] = f"http://{gs.host}:{gs.port}"
+                bench_config["serverModelIds"] = ["pipeline"] * len(bench.ai)
             if bench.server_prior_mode is not None:
                 bench_config["serverPriorMode"] = bench.server_prior_mode
             if bench.parallelism is not None:
                 bench_config["parallelism"] = bench.parallelism
             bench_config["progressInterval"] = bench.progress_interval
+            digest = None
+            if _uses_model(bench.ai):
+                with urllib.request.urlopen(nn_url + "/metadata", timeout=2) as response:
+                    identity = json.load(response)
+                if (identity.get("rules_id") != RULES_ID
+                    or identity.get("game_config") != cfg.game_config
+                    or identity.get("precision") != precision
+                    or not identity.get("checkpoint_sha256")):
+                    raise ValueError("benchmark model identity is incompatible")
+                digest = identity["checkpoint_sha256"]
+                bench_config["modelDigests"] = {nn_url: digest}
+            details = _benchmark_details(cfg, bench, precision, digest)
+            evidence_id = _freeze_benchmark(out_path, bench_config, details, project_root)
+            bench_config["evidenceId"] = evidence_id
+            results = _verified_benchmark(out_path, details)
+            if results is not None:
+                print(f"  Benchmark '{result_name}': verified result, skipping.")
+                _record_game_families(cfg, "development-arena", results.get("games", []))
+                gen_results[result_name] = results
+                if all_results is not None:
+                    all_results.setdefault(gen, {})[result_name] = results
+                    _save_summary(cfg, all_results)
+                    _save_progress_chart(cfg, all_results)
+                continue
 
-            config_name = config_prefix or f"benchmark_gen{gen}"
             config_path = _write_config(cfg, f"{config_name}_{result_name}", bench_config)
 
             args = [
@@ -1456,7 +1570,9 @@ def _step_benchmark(
                 raise RuntimeError(
                     f"Benchmark '{result_name}' completed without writing {out_path}."
                 )
-            results = json.loads(out_path.read_text())
+            results = _read_benchmark(out_path)
+            _record_game_families(cfg, "development-arena", results.get("games", []))
+            _complete_benchmark(out_path, evidence_id)
             gen_results[result_name] = results
             if all_results is not None:
                 all_results.setdefault(gen, {})[result_name] = results
@@ -1471,19 +1587,6 @@ def _step_benchmark(
     return gen_results
 
 
-def _benchmark_score(result: dict[str, Any], label: str, expected_games: int) -> float:
-    total_games = int(result.get("totalGames", 0))
-    if total_games != expected_games:
-        raise RuntimeError(
-            f"Promotion benchmark completed {total_games}/{expected_games} required games."
-        )
-    entry = next((item for item in result.get("winRates", []) if item.get("label") == label), None)
-    if entry is None:
-        raise RuntimeError(f"Promotion benchmark has no win rate for label '{label}'.")
-    draws = int(result.get("draws", 0))
-    return (int(entry.get("wins", 0)) + 0.5 * draws) / total_games
-
-
 def _run_promotion_match(
     cfg: PipelineConfig,
     gen: int,
@@ -1492,115 +1595,171 @@ def _run_promotion_match(
     *,
     name: str,
     gate: PromotionGateConfig,
-    opponent_ai: str,
     challenger_url: str,
     opponent_url: str,
     gimbur_server: _GimburServerProcess,
-) -> tuple[dict[str, Any], float]:
-    _reload_config(cfg)
-    gate = getattr(cfg.promotion, name.split("-", 1)[0])
-    precision = cfg.inference.promotion_precision
-    artifact_name = f"{name}-{precision}"
-    out_path = _promotion_attempt_path(cfg, gen, attempt) / f"{artifact_name}.json"
-    if out_path.is_file():
-        try:
-            result = json.loads(out_path.read_text())
-            if int(result.get("totalGames", 0)) == gate.games:
-                return result, _benchmark_score(result, "challenger", gate.games)
-        except (json.JSONDecodeError, RuntimeError):
-            pass
-        out_path.unlink()
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    bench_config: dict[str, Any] = {
-        "games": gate.games,
-        "ai": [gate.ai, opponent_ai],
-        "playerLabels": ["challenger", "opponent"],
-        "nnUrls": [challenger_url, opponent_url],
-        "mapConfig": cfg.map_config,
-        "output": str(out_path),
-        "verbosity": "quiet",
-    }
-    if cfg.seed is not None:
-        bench_config["seed"] = cfg.seed + gen * 100_000 + attempt * 10_000
-    if gate.search_time_ms is not None:
-        bench_config["searchTimeMs"] = gate.search_time_ms
-    if gate.parallelism is not None:
-        bench_config["parallelism"] = gate.parallelism
-    bench_config["progressInterval"] = gate.progress_interval
-    if gate.ai in _SERVER_AI_KINDS:
-        gs = cfg.gimbur_server
-        bench_config["serverUrl"] = f"http://{gs.host}:{gs.port}"
-        gimbur_server.start(gimbur_server_cfg=cfg.gimbur_server, cwd=project_root)
-
-    config_path = _write_config(
-        cfg, f"promotion_gen{gen}_attempt{attempt}_{artifact_name}", bench_config
-    )
-    try:
-        _run(
-            [
-                "dotnet",
-                "run",
-                "--project",
-                cfg.dotnet_project,
-                "--",
-                "benchmark",
-                "--config",
-                str(config_path),
-            ],
-            label=f"Gen {gen} attempt {attempt}: promotion {name} ({gate.games} games)",
-            cwd=project_root,
-            monitor_cfg=cfg,
-            inference_url=challenger_url,
-        )
-    finally:
-        if gate.ai in _SERVER_AI_KINDS:
-            gimbur_server.stop()
-
-    result = json.loads(out_path.read_text())
-    return result, _benchmark_score(result, "challenger", gate.games)
-
-
-def _evaluate_promotion_gate(
-    gate: PromotionGateConfig, greedy_score: float | None, champion_score: float
+    comparison_count: int,
 ) -> dict[str, Any]:
-    greedy_required = (
-        gate.minimum_score_vs_greedy
-        if gate.minimum_score_vs_greedy is not None
-        else 0.5 + gate.minimum_improvement_vs_greedy
-    )
-    champion_required = (
-        gate.minimum_score_vs_champion
-        if gate.minimum_score_vs_champion is not None
-        else 0.5 + gate.minimum_improvement_vs_champion
-    )
-    passed_greedy = not gate.compare_with_greedy or (
-        greedy_score is not None and greedy_score >= greedy_required
-    )
-    passed_champion = champion_score >= champion_required
+    import urllib.request
+
+    seats = cfg.simulate.players
+    block_size = 2 if seats == 2 else 2 * seats
+    kinds = [gate.ai, gate.ai]
+    labels = ["challenger", "champion"]
+    opponents = gate.opponents or ["greedy"] * (seats - 1)
+
+    def add_opponents(prefix: str, ais: list[str]) -> tuple[int, ...]:
+        first = len(kinds)
+        kinds.extend(ais)
+        labels.extend(f"{prefix}-{index + 1}" for index in range(len(ais)))
+        return tuple(range(first, len(kinds)))
+
+    champion_opponents = (1,) if seats == 2 else add_opponents("opponent", opponents)
+    champion_gain = gate.minimum_improvement_vs_champion
+    if gate.minimum_score_vs_champion is not None:
+        champion_gain = gate.minimum_score_vs_champion - 0.5
+    lineups = [ArenaLineup("incumbent", champion_opponents, max(0.02, champion_gain))]
+    if gate.compare_with_greedy and (seats == 2 or any(ai != "greedy" for ai in opponents)):
+        greedy_gain = gate.minimum_improvement_vs_greedy
+        if gate.minimum_score_vs_greedy is not None:
+            greedy_gain = gate.minimum_score_vs_greedy - 0.5
+        lineups.append(ArenaLineup("greedy", add_opponents("greedy", ["greedy"] * (seats - 1)),
+                                  max(0.0, greedy_gain)))
+
+    def served_identities() -> list[dict]:
+        identities = []
+        for url in (challenger_url, opponent_url):
+            with urllib.request.urlopen(url + "/metadata", timeout=2) as response:
+                identity = json.load(response)
+            if (identity.get("rules_id") != RULES_ID
+                or identity.get("game_config") != cfg.game_config
+                or identity.get("model_config") != cfg.model_config
+                or identity.get("precision") != cfg.inference.promotion_precision
+                or not identity.get("checkpoint_sha256")):
+                raise ValueError("arena model identity has incompatible rules or shape")
+            identities.append(identity)
+        return identities
+
+    def run_suite(split: str, games_per_lineup: int) -> dict[str, Any]:
+        artifact = f"{name}-{cfg.inference.promotion_precision}-{split}"
+        scope = f"promotion_gen{gen}_attempt{attempt}_{artifact}"
+        directory = _promotion_attempt_path(cfg, gen, attempt)
+        out_path = directory / f"{artifact}.json"
+        manifest_path = directory / f"{artifact}.manifest.json"
+        completion_path = directory / f"{artifact}.complete.json"
+        invalid_path = directory / f"{artifact}.invalid.json"
+        if invalid_path.exists():
+            raise ValueError("arena evidence was invalidated")
+        board_count = games_per_lineup // block_size
+        boards = _allocate(cfg, split, gen, scope, board_count)[:board_count]
+        schedule = plan_arena(boards, lineups, seats)
+        model_identities = served_identities()
+        bench_config: dict[str, Any] = {
+            "games": len(schedule.allocation),
+            "ai": kinds,
+            "playerLabels": labels,
+            "nnUrls": [challenger_url, opponent_url, *([challenger_url] * (len(labels) - 2))],
+            "modelDigests": dict(zip(
+                (challenger_url, opponent_url),
+                (identity["checkpoint_sha256"] for identity in model_identities),
+                strict=True,
+            )),
+            "mapConfig": cfg.map_config,
+            "output": str(out_path),
+            "verbosity": "quiet",
+            "allocation": schedule.allocation,
+            "seatSchedule": schedule.seats,
+            "guidanceMode": gate.guidance_mode,
+            "searchTimeMs": gate.search_time_ms if gate.search_time_ms is not None else 1000,
+            "maxSimulations": gate.max_simulations or 2**31 - 1,
+            "maxRolloutDepth": 500,
+            "progressInterval": gate.progress_interval,
+        }
+        if gate.parallelism is not None:
+            bench_config["parallelism"] = gate.parallelism
+        uses_action_server = any(ai in _SERVER_AI_KINDS for ai in kinds)
+        if uses_action_server:
+            gs = cfg.gimbur_server
+            bench_config["serverUrl"] = f"http://{gs.host}:{gs.port}"
+            bench_config["serverModelIds"] = labels
+        manifest = {
+            "version": 1,
+            "rulesId": RULES_ID,
+            "sourceSha256": source_digest(project_root),
+            "eventSeedSource": "environment stream derived from matched setupSeed",
+            "familySize": comparison_count if split == "confirmatory-arena" else len(lineups),
+            "modelIdentities": model_identities,
+            "match": bench_config.copy(),
+            "comparisons": [asdict(lineup) for lineup in lineups],
+        }
+        evidence_id = json_digest(manifest)
+        if manifest_path.exists():
+            if json_digest(json.loads(manifest_path.read_text())) != evidence_id:
+                raise ValueError(f"arena evidence changed at {manifest_path}")
+        else:
+            _write_json_atomic(manifest_path, manifest)
+        bench_config["evidenceId"] = evidence_id
+        if completion_path.exists():
+            completion = json.loads(completion_path.read_text())
+            if (completion.get("evidenceId") != evidence_id
+                or completion.get("resultSha256") != sha256_file(out_path)):
+                raise ValueError("arena result does not match its completed evidence")
+        else:
+            if uses_action_server:
+                gimbur_server.start(
+                    gimbur_server_cfg=cfg.gimbur_server,
+                    cwd=project_root,
+                    inference_models={"challenger": challenger_url, "champion": opponent_url},
+                )
+            try:
+                config_path = _write_config(cfg, scope, bench_config)
+                _run(
+                    ["dotnet", "run", "--project", cfg.dotnet_project, "--", "benchmark",
+                     "--config", str(config_path)],
+                    label=f"Gen {gen} attempt {attempt}: {name} {split}",
+                    cwd=project_root,
+                    monitor_cfg=cfg,
+                    inference_url=challenger_url,
+                )
+            finally:
+                if uses_action_server:
+                    gimbur_server.stop()
+        if served_identities() != model_identities:
+            # This suite must remain unusable on resume even if the service is restored.
+            _write_json_atomic(invalid_path, {"reason": "model identity changed"})
+            raise ValueError("served model identity changed during the match")
+        result = _read_benchmark(out_path)
+        if result.get("evidenceId") != evidence_id:
+            raise ValueError("arena result belongs to different evidence")
+        report = score_arena(
+            schedule, lineups, labels, result, seed=boards[0]["setupSeed"],
+            comparison_count=comparison_count if split == "confirmatory-arena" else None,
+        )
+        _record_game_families(cfg, split, result["games"])
+        if not completion_path.exists():
+            _write_json_atomic(completion_path, {
+                "evidenceId": evidence_id,
+                "resultSha256": sha256_file(out_path),
+            })
+        return report | {"evidenceId": evidence_id, "result": str(out_path)}
+
+    development = None
+    if gate.development_games:
+        development = run_suite("development-arena", gate.development_games)
+        if any(item["gain"] < item["minimumGain"] for item in development["comparisons"].values()):
+            return {"passed": False, "development": development, "confirmation": None}
+    confirmation = run_suite("confirmatory-arena", gate.games)
     return {
-        "games": gate.games,
-        "ai": gate.ai,
-        "greedyScore": greedy_score,
-        "greedyRequired": greedy_required,
-        "championScore": champion_score,
-        "championRequired": champion_required,
-        "passedGreedy": passed_greedy,
-        "passedChampion": passed_champion,
-        "passed": passed_greedy and passed_champion,
+        "passed": confirmation["passed"], "development": development, "confirmation": confirmation,
     }
 
 
 def _promote_candidate(cfg: PipelineConfig, gen: int, attempt: int) -> dict[str, Any]:
     source = _candidate_model_path(cfg, gen, attempt)
     destination = _champion_model_path(cfg, gen)
-    if not source.is_file():
-        raise FileNotFoundError(f"Candidate complete model not found at {source}.")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+    _publish_verified_model(source, destination, cfg)
     legacy = _model_path(cfg, gen)
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, legacy)
+    _publish_verified_model(source, legacy, cfg)
     if cfg.inference.export_fp16:
         source_fp16 = _precision_model_path(source, "fp16")
         shutil.copy2(source_fp16, _precision_model_path(destination, "fp16"))
@@ -1679,6 +1838,14 @@ def _run_promotion_gates(
     challenger_cfg = cfg.serve
     champion_cfg = replace(cfg.serve, port=cfg.serve.port + 1)
     gate_results: dict[str, Any] = {}
+    gates = (("direct", cfg.promotion.direct), ("hybrid", cfg.promotion.hybrid))
+    enabled_gates = [(name, gate) for name, gate in gates if gate.enabled]
+    comparison_count = sum(
+        1 + int(gate.compare_with_greedy and (
+            cfg.simulate.players == 2 or any(ai != "greedy" for ai in gate.opponents)
+        ))
+        for _, gate in enabled_gates
+    )
     try:
         challenger_url = _start_complete_model_server(
             challenger_server,
@@ -1696,36 +1863,22 @@ def _run_promotion_gates(
             project_root,
             cfg.inference.promotion_precision,
         )
-        for name, gate in (("direct", cfg.promotion.direct), ("hybrid", cfg.promotion.hybrid)):
-            if not gate.enabled:
-                continue
-            greedy_score = None
-            if gate.compare_with_greedy:
-                _, greedy_score = _run_promotion_match(
+        for name, gate in enabled_gates:
+            try:
+                gate_results[name] = _run_promotion_match(
                     cfg,
                     gen,
                     attempt,
                     project_root,
-                    name=f"{name}-challenger-vs-greedy",
+                    name=name,
                     gate=gate,
-                    opponent_ai="greedy",
                     challenger_url=challenger_url,
                     opponent_url=champion_url,
                     gimbur_server=gimbur_server,
+                    comparison_count=comparison_count,
                 )
-            _, champion_score = _run_promotion_match(
-                cfg,
-                gen,
-                attempt,
-                project_root,
-                name=f"{name}-challenger-vs-champion",
-                gate=gate,
-                opponent_ai=gate.ai,
-                challenger_url=challenger_url,
-                opponent_url=champion_url,
-                gimbur_server=gimbur_server,
-            )
-            gate_results[name] = _evaluate_promotion_gate(gate, greedy_score, champion_score)
+            except (OSError, ValueError, RuntimeError) as exc:
+                gate_results[name] = {"passed": False, "reason": str(exc)}
     finally:
         challenger_server.stop()
         champion_server.stop()
@@ -1752,6 +1905,17 @@ def _run_promoted_generation(
             if decision.get("passed"):
                 active = _load_champion(cfg)
                 if active is None or active.get("generation") != gen:
+                    if not decision.get("bootstrap"):
+                        if champion is None:
+                            raise RuntimeError("Cannot verify a promotion without its incumbent.")
+                        gates = _run_promotion_gates(
+                            cfg, gen, attempt, project_root, champion, gimbur_server
+                        )
+                        if not all(gate["passed"] for gate in gates.values()):
+                            _write_json_atomic(
+                                decision_path, decision | {"passed": False, "gates": gates}
+                            )
+                            continue
                     active = _promote_candidate(cfg, gen, attempt)
                 _write_json_atomic(
                     generation_path,
@@ -1785,7 +1949,6 @@ def _run_promoted_generation(
                 project_root,
                 simulation_url,
                 target_games_override=target_games,
-                seed_offset=attempt * 100_000,
                 config_suffix=f"_attempt{attempt}",
             )
         finally:
@@ -1889,20 +2052,6 @@ def _run_gen0_milestones(
     summary: list[dict[str, Any]] = summary_document.get("milestones", [])
     summary_by_games = {int(entry["games"]): entry for entry in summary}
 
-    # Reuse an already completed conventional 200-game Gen-0 model/result set.
-    first = cfg.gen0_milestones[0]
-    legacy_model = _champion_model_path(cfg, 0)
-    if first == 200 and legacy_model.is_file() and not _bootstrap_model_path(cfg, first).is_file():
-        destination = _bootstrap_model_path(cfg, first)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(legacy_model, destination)
-        for bench in cfg.benchmarks:
-            legacy_result = _results_path(cfg, 0, bench.name)
-            if legacy_result.is_file():
-                result = _bootstrap_result_path(cfg, first, bench.name)
-                result.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(legacy_result, result)
-
     for games in cfg.gen0_milestones:
         print(f"\n{'#' * 60}\n  GEN-0 BOOTSTRAP: {games} GAMES\n{'#' * 60}\n")
         _step_simulate(
@@ -1911,7 +2060,6 @@ def _run_gen0_milestones(
             project_root,
             nn_url=None,
             target_games_override=games,
-            seed_offset=games,
             config_suffix=f"_bootstrap_{games}",
         )
 
@@ -1972,9 +2120,8 @@ def _run_gen0_milestones(
     final_games = cfg.gen0_milestones[-1]
     final_model = _bootstrap_model_path(cfg, final_games)
     champion = _champion_model_path(cfg, 0)
-    champion.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(final_model, champion)
-    shutil.copy2(final_model, _model_path(cfg, 0))
+    _publish_verified_model(final_model, champion, cfg)
+    _publish_verified_model(final_model, _model_path(cfg, 0), cfg)
     if cfg.inference.export_fp16:
         shutil.copy2(
             _precision_model_path(final_model, "fp16"),
@@ -1991,6 +2138,10 @@ def _run_gen0_milestones(
             destination = _results_path(cfg, 0, name)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
+            for suffix in ("manifest", "complete"):
+                sidecar = _benchmark_sidecar(source, suffix)
+                if sidecar.exists():
+                    shutil.copy2(sidecar, _benchmark_sidecar(destination, suffix))
     _write_json_atomic(
         _champion_manifest_path(cfg),
         {"generation": 0, "attempt": 0, "games": final_games, "model": str(champion)},
@@ -2077,16 +2228,36 @@ def _step_baselines(
     populated from cache where available.
     """
     _reload_config(cfg)
+    import urllib.request
+
     results: dict[str, dict[str, Any]] = {}
     if not cfg.baselines:
         return results
 
     # Determine which baselines need to run vs which are cached.
     pending: list[BaselineBenchmarkConfig] = []
+    identities: dict[str, dict] = {}
     for bench in cfg.baselines:
         out_path = _baseline_path(cfg, bench.name)
-        if out_path.is_file():
-            results[bench.name] = json.loads(out_path.read_text())
+        identity = {}
+        if _uses_model(bench.ai):
+            if not bench.nn_url:
+                raise ValueError(f"Neural baseline '{bench.name}' requires a frozen nnUrl.")
+            metadata_url = bench.nn_url.rstrip("/") + "/metadata"
+            with urllib.request.urlopen(metadata_url, timeout=2) as response:
+                identity = json.load(response)
+            if (identity.get("rules_id") != RULES_ID
+                or identity.get("game_config") != cfg.game_config
+                or not identity.get("checkpoint_sha256") or not identity.get("precision")):
+                raise ValueError(f"Baseline '{bench.name}' model identity is incompatible.")
+            identities[bench.name] = identity
+        details = _benchmark_details(
+            cfg, bench, identity.get("precision", "non-neural"), identity.get("checkpoint_sha256")
+        )
+        verified = _verified_benchmark(out_path, details)
+        if verified is not None:
+            results[bench.name] = verified
+            _record_game_families(cfg, "development-arena", results[bench.name].get("games", []))
             print(f"  Baseline '{bench.name}': cached, skipping.")
         else:
             pending.append(bench)
@@ -2102,6 +2273,7 @@ def _step_baselines(
         gimbur_server.start(
             gimbur_server_cfg=cfg.gimbur_server,
             cwd=project_root,
+            inference_models={bench.name: bench.nn_url for bench in pending if bench.nn_url},
         )
         started_game_server = True
 
@@ -2117,16 +2289,34 @@ def _step_baselines(
                 "output": str(out_path),
                 "verbosity": "quiet",
             }
-            if cfg.seed is not None:
-                bench_config["seed"] = cfg.seed
+            bench_config["allocation"] = _allocate_benchmark(
+                cfg, 0, f"baseline_{bench.name}", bench.games
+            )
             if bench.search_time_ms is not None:
                 bench_config["searchTimeMs"] = bench.search_time_ms
+            else:
+                bench_config["searchTimeMs"] = 1000
+            bench_config["maxSimulations"] = 2**31 - 1
+            bench_config["maxRolloutDepth"] = 500
             if any(ai in _SERVER_AI_KINDS for ai in bench.ai):
                 gs = cfg.gimbur_server
                 bench_config["serverUrl"] = f"http://{gs.host}:{gs.port}"
+                if bench.nn_url:
+                    bench_config["serverModelIds"] = [bench.name] * len(bench.ai)
             bench_config["progressInterval"] = bench.progress_interval
             if bench.server_prior_mode is not None:
                 bench_config["serverPriorMode"] = bench.server_prior_mode
+            identity = identities.get(bench.name, {})
+            if bench.nn_url:
+                bench_config["nnUrl"] = bench.nn_url
+                if identity:
+                    bench_config["modelDigests"] = {bench.nn_url: identity["checkpoint_sha256"]}
+            details = _benchmark_details(
+                cfg, bench, identity.get("precision", "non-neural"),
+                identity.get("checkpoint_sha256"),
+            )
+            evidence_id = _freeze_benchmark(out_path, bench_config, details, project_root)
+            bench_config["evidenceId"] = evidence_id
 
             config_path = _write_config(cfg, f"baseline_{bench.name}", bench_config)
 
@@ -2147,8 +2337,9 @@ def _step_baselines(
                 cwd=project_root,
             )
 
-            if out_path.exists():
-                results[bench.name] = json.loads(out_path.read_text())
+            result = _read_benchmark(out_path)
+            _record_game_families(cfg, "development-arena", result.get("games", []))
+            results[bench.name] = _complete_benchmark(out_path, evidence_id)
 
     finally:
         if started_game_server and gimbur_server is not None:
@@ -2228,12 +2419,15 @@ def _save_summary(cfg: PipelineConfig, all_results: dict[int, dict[str, Any]]) -
         entry: dict[str, Any] = {"generation": gen, "benchmarks": {}}
         for name, data in results.items():
             entry["benchmarks"][name] = {
+                "evidenceId": data.get("evidenceId"),
                 "winRates": _normalize_win_rates(data),
                 "confidence95Margin": _normalize_confidence(data, "confidence95Margin"),
                 "worstCaseConfidence95Margin": _normalize_confidence(
                     data, "worstCaseConfidence95Margin"
                 ),
                 "draws": data.get("draws", 0),
+                "timeouts": data.get("timeouts", 0),
+                "invalidGames": data.get("invalidGames", 0),
                 "totalGames": data.get("totalGames", 0),
             }
         summary.append(entry)
@@ -2414,10 +2608,9 @@ def _run_single_generation(
     if gen > 0 and not sim_already_done:
         _reload_config(cfg)
         prev_model = _model_path(cfg, gen - 1)
-        if not prev_model.exists():
-            raise FileNotFoundError(
-                f"Model for gen {gen - 1} not found at {prev_model}. "
-                f"Cannot run gen {gen} with NN prior."
+        if not _verified_training(prev_model, cfg):
+            raise RuntimeError(
+                f"Gen {gen} requires a verified teacher checkpoint at {prev_model}."
             )
         _ensure_inference_artifacts(cfg, prev_model, project_root)
         server.start(
@@ -2431,7 +2624,8 @@ def _run_single_generation(
         )
         gen_nn_url = f"http://{cfg.serve.host}:{cfg.serve.port}"
 
-    _step_simulate(cfg, gen, project_root, gen_nn_url)
+    if not sim_already_done:
+        _step_simulate(cfg, gen, project_root, gen_nn_url)
 
     # Stop server after simulation (not needed for training).
     if not sim_already_done:

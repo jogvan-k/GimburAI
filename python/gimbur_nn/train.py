@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import time
 from pathlib import Path
@@ -43,9 +44,11 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
+from .artifacts import file_records, json_digest, write_json_atomic
 from .data_loader import SimulationDataset, load_games, split_games
-from .game_config import CONFIGS_BY_NAME
+from .game_config import CONFIGS_BY_NAME, RULES_ID, GameConfig
 from .loss_config import masked_soft_target_cross_entropy, soft_target_cross_entropy
+from .training_metrics import EpochMetrics
 from .transformer_model import (
     MODEL_CONFIGS_BY_NAME,
     GimburTransformer,
@@ -100,23 +103,28 @@ _CONFIG_KEYS: dict[str, str] = {
     "epochs": "epochs",
     "patience": "patience",
     "batchSize": "batch_size",
+    "seed": "seed",
     "lr": "lr",
     "valSplit": "val_split",
+    "validationData": "validation_data",
     "testSplit": "test_split",
     "logInterval": "log_interval",
     "checkpointDir": "checkpoint_dir",
     "checkpointRetention": "checkpoint_retention",
+    "completionManifest": "completion_manifest",
+    "sourceSha256": "source_sha256",
     "maxGames": "max_games",
     "valueLossWeight": "value_loss_weight",
     "policyLossWeight": "policy_loss_weight",
     "mctsValueWeightStart": "mcts_value_weight_start",
     "mctsValueWeightEnd": "mcts_value_weight_end",
+    "valueTargetMode": "value_target_mode",
     "victoryPointSamplingStatistic": "victory_point_sampling_statistic",
     "victoryPointSamplingUpperPercentage": "victory_point_sampling_upper_percentage",
 }
 
 # Attributes whose CLI type is Path.
-_PATH_ATTRS = {"out", "resume", "checkpoint_dir"}
+_PATH_ATTRS = {"out", "resume", "checkpoint_dir", "validation_data", "completion_manifest"}
 
 
 def _apply_config(args: argparse.Namespace, config: dict[str, object]) -> None:
@@ -167,6 +175,8 @@ def _build_dataset(games: list[dict], game_cfg, args: argparse.Namespace) -> Sim
         mcts_value_weight_end=args.mcts_value_weight_end,
         victory_point_sampling_statistic=args.victory_point_sampling_statistic,
         victory_point_sampling_upper_percentage=args.victory_point_sampling_upper_percentage,
+        terminal_values_only=args.value_target_mode == "terminal-only",
+        include_terminal_labels=args.checkpoint_dir is not None,
     )
 
 
@@ -203,6 +213,21 @@ def _load_training_games(
     return selected
 
 
+def _load_frozen_validation(training: list[dict], validation_path: Path) -> list[dict]:
+    validation = load_games(validation_path)
+    if not validation or any(
+        (game.get("allocation") or {}).get("split") != "validation" for game in validation
+    ):
+        raise ValueError("frozen validation data must come from a validation allocation")
+    training_families = {game.get("setupFamily") for game in training}
+    validation_families = {game.get("setupFamily") for game in validation}
+    if None in training_families | validation_families:
+        raise ValueError("frozen validation requires canonical setup family IDs")
+    if training_families & validation_families:
+        raise ValueError("training and validation setup families overlap")
+    return validation
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train GimburTransformer on simulation data.")
     parser.add_argument(
@@ -224,6 +249,7 @@ def parse_args() -> argparse.Namespace:
         choices=sorted(CONFIGS_BY_NAME),
         help="Game configuration preset.",
     )
+    parser.add_argument("--validation-data", type=Path, help="Frozen validation game records.")
     parser.add_argument(
         "--model-config",
         type=str,
@@ -235,6 +261,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--policy-loss-weight", type=float, default=1.0)
     parser.add_argument("--mcts-value-weight-start", type=float, default=0.9)
     parser.add_argument("--mcts-value-weight-end", type=float, default=0.1)
+    parser.add_argument("--value-target-mode", choices=("blend", "terminal-only"), default="blend")
     parser.add_argument(
         "--victory-point-sampling-statistic",
         choices=["median", "average"],
@@ -306,6 +333,10 @@ def parse_args() -> argparse.Namespace:
         default=50,
         help="Print training loss every N batches (0 to disable).",
     )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Seed model, data split and shuffling."
+    )
+    parser.set_defaults(completion_manifest=None, source_sha256=None)
     return parser.parse_args()
 
 
@@ -323,14 +354,17 @@ _ARG_DEFAULTS: dict[str, object] = {
     "epochs": 0,
     "patience": 5,
     "batch_size": 64,
+    "seed": 42,
     "lr": 1e-4,
     "val_split": 0.1,
+    "validation_data": None,
     "test_split": 0.0,
     "log_interval": 50,
     "value_loss_weight": 1.0,
     "policy_loss_weight": 1.0,
     "mcts_value_weight_start": 0.9,
     "mcts_value_weight_end": 0.1,
+    "value_target_mode": "blend",
     "victory_point_sampling_statistic": "median",
     "victory_point_sampling_upper_percentage": 0.10,
 }
@@ -359,21 +393,44 @@ def _save_epoch_checkpoint(
     optimizer: torch.optim.Optimizer,
     best_val_loss: float,
     epochs_without_improvement: int,
+    loader_rng: torch.Generator,
+    device: torch.device,
+    training_signature: str | None = None,
 ) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(
         {
             "architecture": "catan_policy_value_v1",
             "checkpoint_version": 5,
+            "rules_id": RULES_ID,
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "best_val_loss": best_val_loss,
             "epochs_without_improvement": epochs_without_improvement,
+            "training_signature": training_signature,
+            "rng_state": {
+                "python": random.getstate(),
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                "loader": loader_rng.get_state(),
+            },
         },
         temporary,
     )
     temporary.replace(path)
+
+
+def _restore_rng_state(
+    states: dict, loader_rng: torch.Generator, device: torch.device
+) -> None:
+    if (states["cuda"] is not None) != (device.type == "cuda"):
+        raise ValueError("epoch checkpoint RNG state requires the same device type")
+    random.setstate(states["python"])
+    torch.set_rng_state(states["torch"].cpu())
+    loader_rng.set_state(states["loader"].cpu())
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(states["cuda"].cpu(), device)
 
 
 def _prune_epoch_checkpoints(directory: Path, retention: int) -> None:
@@ -403,6 +460,7 @@ def _save_final_model(
         {
             "architecture": "catan_policy_value_v1",
             "checkpoint_version": 5,
+            "rules_id": RULES_ID,
             "model_state_dict": model.state_dict(),
             "model_config": args.model_config,
             "game_config": args.game_config,
@@ -422,7 +480,36 @@ def _load_model_state(path: Path, device: torch.device) -> dict:
         or raw.get("checkpoint_version") != 5
     ):
         raise ValueError("incompatible checkpoint; expected architecture 'catan_policy_value_v1'")
+    if raw.get("rules_id") != RULES_ID:
+        raise ValueError(f"incompatible checkpoint rules; expected {RULES_ID}")
     return raw
+
+
+def _validate_game_contract(games: list[dict], config: GameConfig) -> None:
+    map_aliases = {"mini": {"mini", "m"}, "small": {"small", "sm"}, "standard": {"standard", "s"}}
+    for game in games:
+        if game.get("rulesId") != RULES_ID:
+            raise ValueError(f"incompatible game rules; expected {RULES_ID}")
+        map_name = game.get("map")
+        if (game.get("players") != config.player_count or not isinstance(map_name, str)
+            or map_name.lower() not in map_aliases[config.map_name]):
+            raise ValueError(f"game map or seat count does not match {config.name}")
+
+
+def _training_signature(args: argparse.Namespace, *partitions: list[dict]) -> str:
+    # Audit the exact ordered games, even when a file is replaced without changing
+    # its name. Epoch count and output/monitoring paths may change when resuming.
+    runtime_keys = {
+        "config", "data", "out", "resume", "checkpoint_dir", "checkpoint_retention",
+        "max_games", "epochs", "log_interval", "validation_data",
+    }
+    parameters = {key: getattr(args, key) for key in _ARG_DEFAULTS if key not in runtime_keys}
+    return json_digest({
+        "parameters": parameters,
+        "source": args.source_sha256,
+        "torchVersion": str(torch.__version__),
+        "partitions": [[json_digest(game) for game in partition] for partition in partitions],
+    })
 
 
 def _append_epoch_stats(
@@ -436,6 +523,7 @@ def _append_epoch_stats(
     val_policy_loss: float | None,
     is_best: bool,
     elapsed_s: float,
+    metrics: dict | None = None,
 ) -> None:
     entry: dict[str, object] = {
         "epoch": epoch,
@@ -451,6 +539,8 @@ def _append_epoch_stats(
         entry["val_policy_loss"] = round(val_policy_loss, 6)
     entry["best"] = is_best
     entry["elapsed_s"] = round(elapsed_s, 2)
+    if metrics is not None:
+        entry["metrics"] = metrics
     with stats_path.open("a") as fh:
         fh.write(json.dumps(entry) + "\n")
 
@@ -468,6 +558,7 @@ def _run_epoch(
     phase: str,
     value_loss_weight: float = 1.0,
     policy_loss_weight: float = 1.0,
+    metrics: EpochMetrics | None = None,
 ) -> tuple[float, float, float]:
     """Run one epoch (train or eval).
 
@@ -502,6 +593,9 @@ def _run_epoch(
                 output["policy"], policy_targets, legal_mask
             )
             loss = value_loss_weight * value_loss + policy_loss_weight * policy_loss
+            if metrics is not None:
+                metrics.record(token_ids, output["value"], batch[4].to(device),
+                               output["policy"], policy_targets, legal_mask)
 
             if is_train:
                 assert optimizer is not None
@@ -549,12 +643,17 @@ def main() -> None:
         raise SystemExit("Error: --game-config is required (via CLI or config file).")
     if args.model_config is None:
         raise SystemExit("Error: --model-config is required (via CLI or config file).")
+    if args.value_target_mode not in {"blend", "terminal-only"}:
+        raise SystemExit("Error: valueTargetMode must be blend or terminal-only.")
 
     game_cfg = CONFIGS_BY_NAME[args.game_config]
     model_cfg = MODEL_CONFIGS_BY_NAME[args.model_config]
 
     # ── Device ───────────────────────────────────────────────────────
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    loader_rng = torch.Generator().manual_seed(args.seed ^ 0x4907)
 
     # ── Model ────────────────────────────────────────────────────────
     model = GimburTransformer(game_cfg, model_cfg)
@@ -564,6 +663,8 @@ def main() -> None:
     best_val_loss = float("inf")
     epochs_without_improvement = 0
     resume_optimizer_state: dict | None = None
+    resume_rng_state: dict | None = None
+    resume_signature: str | None = None
 
     if args.resume is not None:
         resume_path = args.resume
@@ -581,8 +682,14 @@ def main() -> None:
                 )
             if ckpt.get("checkpoint_version") != 5:
                 raise SystemExit("Error: incompatible checkpoint; expected version 5")
+            if ckpt.get("rules_id") != RULES_ID:
+                raise SystemExit(f"Error: incompatible checkpoint rules; expected {RULES_ID}")
             model.load_state_dict(ckpt["model_state_dict"])
             resume_optimizer_state = ckpt["optimizer_state_dict"]
+            resume_rng_state = ckpt.get("rng_state")
+            resume_signature = ckpt.get("training_signature")
+            if resume_rng_state is None:
+                print("Epoch checkpoint predates RNG tracking; this resume is not exact.")
             start_epoch = ckpt["epoch"]
             best_val_loss = ckpt["best_val_loss"]
             epochs_without_improvement = ckpt["epochs_without_improvement"]
@@ -612,6 +719,7 @@ def main() -> None:
     t0 = time.monotonic()
     try:
         all_games = _load_training_games(args.data, args.max_games)
+        _validate_game_contract(all_games, game_cfg)
     except ValueError as exc:
         raise SystemExit(f"Error: {exc}.") from exc
     elapsed = time.monotonic() - t0
@@ -629,9 +737,23 @@ def main() -> None:
         return
 
     # ── Game-level train / val / test split ──────────────────────────
-    train_games, val_games, test_games = split_games(
-        all_games, val=args.val_split, test=args.test_split
-    )
+    if args.validation_data is not None:
+        if args.test_split:
+            raise SystemExit("Error: frozen validation requires a separate test suite.")
+        train_games, test_games = all_games, []
+        try:
+            val_games = _load_frozen_validation(train_games, args.validation_data)
+            _validate_game_contract(val_games, game_cfg)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}.") from exc
+    else:
+        train_games, val_games, test_games = split_games(
+            all_games, val=args.val_split, test=args.test_split, seed=args.seed
+        )
+
+    signature = _training_signature(args, train_games, val_games, test_games)
+    if resume_signature is not None and resume_signature != signature:
+        raise SystemExit("Error: epoch checkpoint training inputs or settings have changed.")
 
     train_dataset = _build_dataset(train_games, game_cfg, args)
     print(f"Train: {len(train_games):,} games -> {len(train_dataset):,} samples")
@@ -654,6 +776,7 @@ def main() -> None:
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
+        generator=loader_rng,
     )
     val_loader: DataLoader | None = None
     if val_dataset is not None:
@@ -668,6 +791,8 @@ def main() -> None:
     if resume_optimizer_state is not None:
         optimizer.load_state_dict(resume_optimizer_state)
         print("Restored optimizer state from checkpoint.")
+    if resume_rng_state is not None:
+        _restore_rng_state(resume_rng_state, loader_rng, device)
 
     # ── Checkpoint directory setup ───────────────────────────────────
     checkpoint_dir: Path | None = args.checkpoint_dir
@@ -680,12 +805,15 @@ def main() -> None:
     max_epochs = args.epochs if args.epochs > 0 else None
     epoch = start_epoch
 
-    while True:
-        epoch += 1
-        if max_epochs is not None and epoch > max_epochs:
+    while max_epochs is None or epoch < max_epochs:
+        if epoch > 0 and val_loader is not None and epochs_without_improvement >= args.patience:
+            print(f"Early stopping: no val loss improvement for {args.patience} epochs")
             break
+        epoch += 1
 
         t_start = time.monotonic()
+        train_metrics = EpochMetrics(game_cfg) if stats_path is not None else None
+        val_metrics = EpochMetrics(game_cfg) if stats_path is not None and val_loader else None
 
         train_loss, train_value_loss, train_policy_loss = _run_epoch(
             model,
@@ -697,6 +825,7 @@ def main() -> None:
             "train",
             value_loss_weight=args.value_loss_weight,
             policy_loss_weight=args.policy_loss_weight,
+            metrics=train_metrics,
         )
 
         label = f"{epoch}/{max_epochs}" if max_epochs else str(epoch)
@@ -720,6 +849,7 @@ def main() -> None:
                 "val",
                 value_loss_weight=args.value_loss_weight,
                 policy_loss_weight=args.policy_loss_weight,
+                metrics=val_metrics,
             )
             msg += (
                 f" | val loss {val_loss:.4f} "
@@ -746,7 +876,9 @@ def main() -> None:
         if checkpoint_dir is not None:
             ckpt_path = checkpoint_dir / f"epoch_{epoch}.pt"
             _save_epoch_checkpoint(
-                ckpt_path, epoch, model, optimizer, best_val_loss, epochs_without_improvement
+                ckpt_path, epoch, model, optimizer, best_val_loss, epochs_without_improvement,
+                loader_rng, device,
+                signature,
             )
             _prune_epoch_checkpoints(checkpoint_dir, args.checkpoint_retention)
             assert stats_path is not None
@@ -761,11 +893,12 @@ def main() -> None:
                 val_policy_loss,
                 is_best,
                 elapsed,
+                {
+                    "train": train_metrics.report() if train_metrics is not None else None,
+                    "validation": val_metrics.report() if val_metrics is not None else None,
+                    "trainSamplesPerSecond": len(train_dataset) / elapsed,
+                },
             )
-
-        if val_loader is not None and epochs_without_improvement >= args.patience:
-            print(f"Early stopping: no val loss improvement for {args.patience} epochs")
-            break
 
     print(f"Training complete ({epoch} epochs). Checkpoint at {args.out}")
 
@@ -795,6 +928,40 @@ def main() -> None:
             f"(value {test_value_loss:.4f}, policy {test_policy_loss:.4f})"
         )
 
+    if args.completion_manifest is not None:
+        checkpoint = _load_model_state(args.out, torch.device("cpu"))
+        if (checkpoint.get("game_config") != args.game_config
+            or checkpoint.get("model_config") != args.model_config):
+            raise RuntimeError("checkpoint metadata does not match the training configuration")
+        write_json_atomic(
+            args.completion_manifest,
+            {
+                "version": 1,
+                "architecture": checkpoint["architecture"],
+                "checkpointVersion": checkpoint["checkpoint_version"],
+                "rulesId": RULES_ID,
+                "gameConfig": args.game_config,
+                "modelConfig": args.model_config,
+                "sourceSha256": args.source_sha256,
+                "trainingSignature": signature,
+                "resolvedConfig": json.loads(json.dumps(vars(args), default=str)),
+                "files": file_records([args.out], args.out.parent),
+                "trainingGames": len(train_games),
+                "trainingSamples": len(train_dataset),
+                "trainingSampleBreakdown": train_dataset.sample_counts.report(),
+                "validationGames": len(val_games),
+                "validationSamples": len(val_dataset) if val_dataset is not None else 0,
+                "validationSampleBreakdown": (
+                    val_dataset.sample_counts.report() if val_dataset is not None else []
+                ),
+                "trainingGameIds": [
+                    (game.get("allocation") or {}).get("gameId") for game in train_games
+                ],
+                "validationGameIds": [
+                    (game.get("allocation") or {}).get("gameId") for game in val_games
+                ],
+            },
+        )
     if checkpoint_dir is not None:
         (checkpoint_dir / "training_complete").write_text(f"{epoch}\n")
 

@@ -1,34 +1,129 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from gimbur_nn.allocation import register_setup_families, reserve_games
+from gimbur_nn.artifacts import file_records
+from gimbur_nn.game_config import RULES_ID
 from gimbur_nn.pipeline import (
     BenchmarkConfig,
     PipelineConfig,
-    PromotionGateConfig,
     SimulateConfig,
     TrainConfig,
-    _benchmark_score,
     _build_serve_config,
+    _complete_benchmark,
     _count_json_files,
     _discard_stop_reason,
     _ensure_inference_artifacts,
-    _evaluate_promotion_gate,
+    _freeze_benchmark,
     _generation_complete,
     _load_config,
     _load_section,
     _precision_benchmark_name,
     _precision_model_path,
+    _publish_verified_model,
     _reload_config,
     _run_gen0_milestones,
     _save_progress_chart,
     _save_summary,
     _step_simulate,
     _step_train,
+    _verified_benchmark,
+    _verified_training,
 )
+
+
+def test_benchmark_evidence_detects_budget_model_and_result_changes(tmp_path) -> None:
+    path = tmp_path / "arena.json"
+    settings = {"games": 2, "maxSimulations": 32, "ai": ["nn", "greedy"]}
+    details = {"checkpointSha256": "first"}
+    evidence = _freeze_benchmark(path, settings, details, tmp_path)
+    path.write_text(json.dumps({"rulesId": RULES_ID, "evidenceId": evidence, "totalGames": 2}))
+    assert _verified_benchmark(path, details) is None
+    _complete_benchmark(path, evidence)
+    assert _verified_benchmark(path, details)["totalGames"] == 2
+    with pytest.raises(ValueError, match="evidence changed"):
+        _freeze_benchmark(path, settings | {"maxSimulations": 64}, details, tmp_path)
+    with pytest.raises(ValueError, match="evidence changed"):
+        _verified_benchmark(path, {"checkpointSha256": "second"})
+    with path.open("a") as handle:
+        handle.write("\n")
+    with pytest.raises(ValueError, match="evidence changed"):
+        _verified_benchmark(path, details)
+
+
+def test_interrupted_champion_publication_retries_without_certifying_partial_output(
+    tmp_path, monkeypatch,
+) -> None:
+    cfg = PipelineConfig()
+    source = tmp_path / "model.pt"
+    source.write_bytes(b"checkpoint fixture")
+    source.with_suffix(".pt.manifest.json").write_text(json.dumps({
+        "version": 1, "rulesId": RULES_ID, "architecture": "catan_policy_value_v1",
+        "checkpointVersion": 5, "gameConfig": cfg.game_config, "modelConfig": cfg.model_config,
+        "files": file_records([source], source.parent),
+    }))
+    destination = tmp_path / "champion.pt"
+
+    def interrupt(*args, **kwargs):
+        raise InterruptedError("before publishing completion")
+
+    with monkeypatch.context() as injected:
+        injected.setattr("gimbur_nn.pipeline._write_json_atomic", interrupt)
+        with pytest.raises(InterruptedError):
+            _publish_verified_model(source, destination, cfg)
+    assert destination.read_bytes() == source.read_bytes()
+    assert not _verified_training(destination, cfg)
+    _publish_verified_model(source, destination, cfg)
+    assert _verified_training(destination, cfg)
+
+
+def test_game_allocations_do_not_overlap_across_generations_and_splits(tmp_path) -> None:
+    ledger = tmp_path / "allocation.sqlite3"
+    allocations = [
+        reserve_games(ledger, 42, "training", 0, "self-play", 1000),
+        reserve_games(ledger, 42, "training", 1, "self-play", 1000),
+        reserve_games(ledger, 42, "validation", 0, "frozen", 1000),
+        reserve_games(ledger, 42, "development-arena", 0, "benchmark", 10_000),
+        reserve_games(ledger, 42, "confirmatory-arena", 0, "sealed", 10_000),
+    ]
+    games = [game for allocation in allocations for game in allocation]
+    assert len({game["gameId"] for game in games}) == len(games)
+    assert len({game["setupSeed"] for game in games}) == len(games)
+
+
+def test_allocations_resume_and_extend_under_concurrent_dispatch(tmp_path) -> None:
+    ledger = tmp_path / "allocation.sqlite3"
+    first = reserve_games(ledger, 7, "training", 0, "self-play", 8)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        later = [
+            pool.submit(reserve_games, ledger, 7, "training", 0, "self-play", count)
+            for count in (18, 12)
+        ]
+        extended, retried = (future.result() for future in later)
+
+    assert extended[:8] == first
+    assert extended[:12] == retried
+    assert extended[8]["attempt"] == 9
+    assert reserve_games(ledger, 7, "training", 0, "self-play", 8) == first
+    with pytest.raises(ValueError, match="seed"):
+        reserve_games(ledger, 8, "training", 0, "self-play", 8)
+
+
+def test_setup_family_membership_survives_retries_and_replay_window_changes(tmp_path) -> None:
+    ledger = tmp_path / "allocation.sqlite3"
+    first, next_family = "a" * 64, "b" * 64
+    register_setup_families(ledger, "validation", [first])
+    register_setup_families(ledger, "validation", [first])
+    with pytest.raises(ValueError, match="belongs to validation"):
+        register_setup_families(ledger, "training", [next_family, first])
+    register_setup_families(ledger, "confirmatory-arena", [next_family])
+    with pytest.raises(ValueError, match="belongs to confirmatory-arena"):
+        register_setup_families(ledger, "development-arena", [next_family])
 
 
 def test_train_config_loads_replay_window() -> None:
@@ -173,6 +268,12 @@ def test_gen0_milestones_use_cumulative_targets(tmp_path, monkeypatch) -> None:
     def train(cfg, gen, root, out_path_override=None, **kwargs):
         out_path_override.parent.mkdir(parents=True, exist_ok=True)
         out_path_override.write_text("model")
+        out_path_override.with_suffix(".pt.manifest.json").write_text(json.dumps({
+            "version": 1, "architecture": "catan_policy_value_v1", "checkpointVersion": 5,
+            "rulesId": RULES_ID,
+            "gameConfig": cfg.game_config, "modelConfig": cfg.model_config,
+            "files": file_records([out_path_override], out_path_override.parent),
+        }))
 
     def benchmark(cfg, gen, root, url, output_path_for=None, **kwargs):
         path = output_path_for("nn")
@@ -201,44 +302,6 @@ def test_gen0_milestones_use_cumulative_targets(tmp_path, monkeypatch) -> None:
     assert (tmp_path / "models/champions/gen0/model.pt").read_text() == "model"
 
 
-def test_promotion_gate_requires_both_thresholds() -> None:
-    gate = PromotionGateConfig(
-        minimum_improvement_vs_greedy=0.02,
-        minimum_improvement_vs_champion=0.01,
-    )
-
-    assert _evaluate_promotion_gate(gate, 0.52, 0.51)["passed"]
-    assert not _evaluate_promotion_gate(gate, 0.519, 0.60)["passed"]
-    assert not _evaluate_promotion_gate(gate, 0.60, 0.509)["passed"]
-
-
-def test_promotion_gate_can_skip_greedy_comparison() -> None:
-    gate = PromotionGateConfig(
-        compare_with_greedy=False,
-        minimum_improvement_vs_greedy=0.25,
-        minimum_improvement_vs_champion=0.01,
-    )
-
-    result = _evaluate_promotion_gate(gate, None, 0.51)
-
-    assert result["passed"]
-    assert result["passedGreedy"]
-    assert result["greedyScore"] is None
-
-
-def test_promotion_gate_accepts_explicit_sub_fifty_percent_score() -> None:
-    gate = PromotionGateConfig(
-        minimum_score_vs_greedy=0.30,
-        minimum_score_vs_champion=0.40,
-    )
-
-    result = _evaluate_promotion_gate(gate, 0.33, 0.42)
-
-    assert result["passed"]
-    assert result["greedyRequired"] == 0.30
-    assert result["championRequired"] == 0.40
-
-
 def test_pipeline_rejects_invalid_explicit_promotion_score(tmp_path) -> None:
     path = tmp_path / "pipeline.json"
     path.write_text(
@@ -256,16 +319,21 @@ def test_pipeline_rejects_invalid_explicit_promotion_score(tmp_path) -> None:
         _load_config(path)
 
 
-def test_promotion_benchmark_score_counts_draws_and_requires_exact_games() -> None:
-    result = {
-        "totalGames": 10,
-        "draws": 2,
-        "winRates": [{"label": "challenger", "wins": 5, "rate": 0.5}],
+def test_multiplayer_promotion_requires_complete_blocks(tmp_path) -> None:
+    path = tmp_path / "pipeline.json"
+    config = {
+        "mapConfig": "small", "gameConfig": "small_3p", "simulate": {"players": 3},
+        "promotion": {
+            "enabled": True, "hybrid": {"enabled": False},
+            "direct": {"games": 7, "opponents": ["greedy", "greedy"]},
+        },
     }
-
-    assert _benchmark_score(result, "challenger", 10) == 0.6
-    with pytest.raises(RuntimeError, match="10/11"):
-        _benchmark_score(result, "challenger", 11)
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="whole 6-game blocks"):
+        _load_config(path)
+    config["promotion"]["direct"]["games"] = 12
+    path.write_text(json.dumps(config))
+    assert _load_config(path).promotion.direct.opponents == ["greedy", "greedy"]
 
 
 def test_promotion_generation_completion_uses_terminal_decision(tmp_path) -> None:
@@ -383,7 +451,8 @@ def test_step_simulate_writes_discard_policy_config(tmp_path, monkeypatch) -> No
         lambda *args, **kwargs: type("R", (), {"returncode": 0})(),
     )
 
-    _step_simulate(cfg, 0, tmp_path, None)
+    with pytest.raises(ValueError, match="expected 1 accepted"):
+        _step_simulate(cfg, 0, tmp_path, None)
 
     config = json.loads((tmp_path / "models/.configs/simulate_gen0.json").read_text())
     assert config["maxErrorsPerGame"] == 3
@@ -423,7 +492,8 @@ def test_step_train_passes_value_blending_and_state_sampling(tmp_path, monkeypat
     )
     monkeypatch.setattr("gimbur_nn.pipeline._run", lambda *args, **kwargs: None)
 
-    _step_train(cfg, 0, tmp_path)
+    with pytest.raises(RuntimeError, match="did not publish"):
+        _step_train(cfg, 0, tmp_path)
 
     config = json.loads((tmp_path / "models/.configs/train_gen0.json").read_text())
     assert config["mctsValueWeightStart"] == 0.75
@@ -443,7 +513,8 @@ def test_step_train_resumes_incomplete_epoch_checkpoint(tmp_path, monkeypatch) -
     cfg = PipelineConfig(data_dir=str(tmp_path / "data"), model_dir=str(tmp_path / "models"))
     monkeypatch.setattr("gimbur_nn.pipeline._run", lambda *args, **kwargs: None)
 
-    _step_train(cfg, 0, tmp_path)
+    with pytest.raises(RuntimeError, match="did not publish"):
+        _step_train(cfg, 0, tmp_path)
 
     config = json.loads((tmp_path / "models/.configs/train_gen0.json").read_text())
     assert config["resume"] == str(checkpoint_dir)
@@ -457,6 +528,16 @@ def test_step_train_skips_completed_epoch_checkpoint(tmp_path, monkeypatch) -> N
     (checkpoint_dir / "epoch_1.pt").write_text("epoch")
     (checkpoint_dir / "training_complete").write_text("1\n")
     cfg = PipelineConfig(data_dir=str(tmp_path / "data"), model_dir=str(tmp_path / "models"))
+    manifest = {
+        "version": 1,
+        "files": file_records([model], model.parent),
+        "architecture": "catan_policy_value_v1",
+        "rulesId": RULES_ID,
+        "checkpointVersion": 5,
+        "gameConfig": cfg.game_config,
+        "modelConfig": cfg.model_config,
+    }
+    model.with_suffix(".pt.manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(
         "gimbur_nn.pipeline._run",
         lambda *args, **kwargs: pytest.fail("completed training should be skipped"),
@@ -498,8 +579,10 @@ def test_complete_mode_generates_state_sim_and_one_train_config(tmp_path, monkey
     )
     monkeypatch.setattr("gimbur_nn.pipeline._run", lambda *args, **kwargs: None)
 
-    _step_simulate(cfg, 0, tmp_path, None)
-    _step_train(cfg, 0, tmp_path)
+    with pytest.raises(ValueError, match="expected 1 accepted"):
+        _step_simulate(cfg, 0, tmp_path, None)
+    with pytest.raises(RuntimeError, match="did not publish"):
+        _step_train(cfg, 0, tmp_path)
 
     sim = json.loads((tmp_path / "models/.configs/simulate_gen0.json").read_text())
     state = json.loads((tmp_path / "models/.configs/train_gen0.json").read_text())
@@ -521,7 +604,8 @@ def test_promotion_training_caps_newest_generation_to_exact_target(tmp_path, mon
     )
     monkeypatch.setattr("gimbur_nn.pipeline._run", lambda *args, **kwargs: None)
 
-    _step_train(cfg, 2, tmp_path, max_games_override=150, config_suffix="_attempt1")
+    with pytest.raises(RuntimeError, match="did not publish"):
+        _step_train(cfg, 2, tmp_path, max_games_override=150, config_suffix="_attempt1")
 
     train_config = json.loads(
         (tmp_path / "models/.configs/train_gen2_attempt1.json").read_text()
@@ -534,7 +618,7 @@ def test_promotion_training_caps_newest_generation_to_exact_target(tmp_path, mon
     ]
 
 
-def test_complete_mode_resume_requires_shared_data_and_model(tmp_path) -> None:
+def test_complete_mode_resume_requires_valid_manifests_and_content(tmp_path) -> None:
     cfg = PipelineConfig(
         data_dir=str(tmp_path / "data"),
         model_dir=str(tmp_path / "models"),
@@ -544,11 +628,31 @@ def test_complete_mode_resume_requires_shared_data_and_model(tmp_path) -> None:
     )
     data = tmp_path / "data/gen0"
     data.mkdir(parents=True)
-    (data / "game.json").write_text("{}")
+    game = data / "game.json"
+    game.write_text("{}")
     assert not _generation_complete(cfg, 0)
     (tmp_path / "models").mkdir()
-    (tmp_path / "models/gen0.pt").write_text("")
+    model = tmp_path / "models/gen0.pt"
+    model.write_text("weights fixture")
+    assert not _generation_complete(cfg, 0)
+
+    manifests = data / ".manifests"
+    manifests.mkdir()
+    (manifests / "simulation-1.json").write_text(json.dumps({
+        "version": 1, "rulesId": RULES_ID, "acceptedGames": 1, "files": file_records([game], data),
+    }))
+    model.with_suffix(".pt.manifest.json").write_text(json.dumps({
+        "version": 1, "architecture": "catan_policy_value_v1", "checkpointVersion": 5,
+        "rulesId": RULES_ID,
+        "gameConfig": cfg.game_config, "modelConfig": cfg.model_config,
+        "files": file_records([model], model.parent),
+    }))
     assert _generation_complete(cfg, 0)
+    game.write_text("truncated")
+    assert not _generation_complete(cfg, 0)
+    game.write_text("{}")
+    model.write_text("changed")
+    assert not _generation_complete(cfg, 0)
 
 
 def test_summary_preserves_confidence_metadata(tmp_path) -> None:

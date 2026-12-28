@@ -451,12 +451,13 @@ class TestLoadSamples:
 
     def test_player_rotation_applied(self, tmp_path: Path) -> None:
         """The acting player is rotated into canonical slot one."""
+        state = MINI_STATE_ONLY.replace("|-t|", "|+t|")
         game = _make_game(
             board=MINI_BOARD,
             board_perms=[],
             states=[
                 _make_state(
-                    state_str=MINI_STATE_ONLY,
+                    state_str=state,
                     state_perms=[],
                     best_action_wins=[60.0, 40.0],
                     player_turn=2,
@@ -469,7 +470,7 @@ class TestLoadSamples:
 
         token_ids = samples[0][0]
         tokenizer = StateTokenizer(MINI_2P)
-        compact = (MINI_BOARD + "|" + MINI_STATE_ONLY).translate(str.maketrans("", "", "|/"))
+        compact = (MINI_BOARD + "|" + state).translate(str.maketrans("", "", "|/"))
         assert torch.equal(token_ids, tokenizer.tokenize(tokenizer.rotate_player_state(compact, 2)))
 
     def test_empty_file(self, tmp_path: Path) -> None:
@@ -601,6 +602,28 @@ class TestExpandGames:
         torch.testing.assert_close(value, torch.tensor([0.25, 0.75]))
         assert policy.sum() == 0
         assert not legal_mask.any()
+
+    @pytest.mark.parametrize("values", [[float("nan"), 0.5], [1.0], [0.4, 0.4], [-0.1, 1.1]])
+    def test_invalid_exact_distribution_is_rejected(self, values: list[float]) -> None:
+        game = _simple_game([25.0, 75.0])
+        game["states"][0]["valueTarget"] = values
+        with pytest.raises(ValueError, match="value distribution"):
+            expand_games([game], MINI_2P)
+
+    def test_draw_and_timeout_supply_different_value_evidence(self) -> None:
+        game = _simple_game([25.0, 75.0])
+        game["winner"] = 0
+        game["outcome"] = {"kind": "draw", "utilities": [0.5, 0.5]}
+        draw = expand_games(
+            [game], MINI_2P, mcts_value_weight_start=0, mcts_value_weight_end=0
+        )[0][1]
+        torch.testing.assert_close(draw, torch.tensor([0.5, 0.5]))
+        game["outcome"] = {"kind": "timeout", "utilities": None}
+        timeout = expand_games(
+            [game], MINI_2P, mcts_value_weight_start=0, mcts_value_weight_end=0
+        )[0][1]
+        torch.testing.assert_close(timeout, torch.tensor([0.25, 0.75]))
+        assert expand_games([game], MINI_2P, terminal_values_only=True) == []
 
     def test_reached_terminal_without_exact_target_still_blends_rollouts(self) -> None:
         game = _simple_game([25.0, 75.0])

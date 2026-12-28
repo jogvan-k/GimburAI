@@ -19,6 +19,7 @@
     "intervalSeconds": 120,
     "outputDir": "pipeline/results/monitoring"
   },
+  // Each milestone reruns training and every benchmark. Use [] for the mini pilot.
   "gen0Milestones": [200, 400, 600, 800, 1000],
   "simulate": {
     "games": 1000,
@@ -28,6 +29,10 @@
     "maxRolloutDepth": 500,
     "greedyPrior": true,
     "greedyPriorUniformMix": 0.25,
+    "rootDirichletAlpha": 0.3,
+    "rootDirichletEpsilon": 0.25,
+    "visitTemperature": 1.0,
+    "temperatureMoves": 30,
     "symmetries": true,
     "verbosity": "quiet",
     "oversample": 1.1,
@@ -41,15 +46,18 @@
     "maxConsecutiveDiscards": 5
   },
   "train": {
-    "epochs": 0,
+    "epochs": 30,
     "patience": 5,
     "batchSize": 64,
     "lr": 1e-4,
     "valSplit": 0.1,
+    // Positive counts allocate frozen validation independently of the replay window.
+    "validationGames": 0,
     "testSplit": 0.0,
     "logInterval": 50,
     "mctsValueWeightStart": 0.9,
     "mctsValueWeightEnd": 0.1,
+    "valueTargetMode": "blend",
     "victoryPointSamplingStatistic": "median",
     "victoryPointSamplingUpperPercentage": 0.10,
     "valueLossWeight": 1.0,
@@ -70,13 +78,16 @@
     "additionalTrainingGames": 500,
     "maxRetries": 2,
     "direct": {
+      // Per lineup; must be a whole number of matched board blocks.
       "games": 10000,
+      "developmentGames": 0,
       "ai": "nn",
       "minimumImprovementVsGreedy": 0.0,
       "minimumImprovementVsChampion": 0.0
     },
     "hybrid": {
       "games": 1000,
+      "developmentGames": 0,
       "ai": "server-mcts-nn",
       "searchTimeMs": 1000,
       "minimumImprovementVsGreedy": 0.0,
