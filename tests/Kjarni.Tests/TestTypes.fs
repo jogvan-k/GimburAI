@@ -2,6 +2,7 @@ module KjarniTest.TestTypes
 
 open System
 open Kjarni
+open Kjarni.MCTS.Algorithm
 
 let p1 = Player.Player1
 let p2 = Player.Player2
@@ -24,6 +25,7 @@ type node(playerTurn, turnNumber, value, hash, parent: ICoreState option) =
 
     interface ICoreState with
         member _.PlayerTurn = playerTurn
+        member _.TerminalUtilities() = oneHotOutcome(playerTurn, 2)
         member _.TurnNumber = turnNumber
         member _.NumberOfPlayers = 2
 
@@ -81,6 +83,7 @@ type stochastic_action(outcomes: (int * ICoreState) array) =
 /// with the given (weight, childNode) outcomes.
 type stochastic_node(playerTurn, turnNumber, value, hash, outcomes: (int * node) list) =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = playerTurn
         member _.TurnNumber = turnNumber
         member _.NumberOfPlayers = 2

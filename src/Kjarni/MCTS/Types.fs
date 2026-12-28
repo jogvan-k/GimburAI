@@ -16,6 +16,11 @@ type MCTSState(state: ICoreState) =
     let mutable _densePriors: float[] option = None
     let mutable _flattenedPriors: float[] option = None
     let mutable _valueEstimates: float[] option = None
+    let mutable _searchInProgress = 0
+
+    member internal _.TryBeginSearch() = Interlocked.CompareExchange(&_searchInProgress, 1, 0) = 0
+    member internal _.EndSearch() = Volatile.Write(&_searchInProgress, 0)
+
     /// Unique identifier for this node, used to correlate prior responses.
     member _.NodeId = _nodeId
     member _.Rollouts

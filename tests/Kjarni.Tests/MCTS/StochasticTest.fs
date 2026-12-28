@@ -27,6 +27,7 @@ type simple_det_action(target: ICoreState) =
 /// A state whose Actions() array contains both deterministic and stochastic entries.
 type mixed_state(playerTurn, hash, deterministicChildren: ICoreState list, stochasticOutcomes: (int * ICoreState) list) =
     interface ICoreState with
+        member _.TerminalUtilities() = oneHotOutcome(playerTurn, 2)
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
@@ -51,6 +52,7 @@ type mixed_state(playerTurn, hash, deterministicChildren: ICoreState list, stoch
 /// A state whose Actions() contains a single deterministic action pointing to a target.
 type single_det_state(playerTurn, hash, target: ICoreState) =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
@@ -68,6 +70,7 @@ type counting_det_action(target: ICoreState, calls: int ref) =
 
 type counting_rollout_state(playerTurn, hash, target: ICoreState, calls: int ref) =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0

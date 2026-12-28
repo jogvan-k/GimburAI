@@ -160,7 +160,58 @@ public class CatanStateTests
             Assert.That(parsed.DevCardsRemaining(DevCardType.Monopoly), Is.Zero);
             Assert.That(parsed.DevCardsRemaining(DevCardType.YearOfPlenty), Is.Zero);
             Assert.That(parsed.WinnerPlayer, Is.EqualTo(2));
+            Assert.That(parsed.CurrentPlayer, Is.EqualTo(1));
+            Assert.That(parsed.TerminalUtilities(), Is.EqualTo(new[] { 0.0, 1.0 }));
         });
+    }
+
+    [Test]
+    public void RestoredTerminalUtilityUsesWinnerRatherThanActorOrTurnOwner()
+    {
+        var config = GameConfig.Standard;
+        var state = new CatanState(config, 3, new Random(17));
+        var sections = state.SerializeHumanReadable().Split('|');
+        sections[3] = "+d";
+        sections[7] = "00000/20000/00000";
+        sections[11] = "1-0_0";
+        sections[13] = "*";
+
+        var restored = CatanState.DeserializeHumanReadable(config, 3, string.Join('|', sections));
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored.CurrentPlayer, Is.EqualTo(2));
+            Assert.That(restored.TurnOwner, Is.EqualTo(1));
+            Assert.That(restored.WinnerPlayer, Is.EqualTo(3));
+            Assert.That(restored.TerminalUtilities(), Is.EqualTo(new[] { 0.0, 0.0, 1.0 }));
+            Assert.That(restored.Actions(), Is.Empty);
+        });
+    }
+
+    [Test]
+    public void WhenMultipleSeatsQualifyOnlyTheTurnOwnerWins()
+    {
+        var config = GameConfig.Standard;
+        var state = new CatanState(config, 3, new Random(17));
+        for (var player = 1; player <= 2; player++)
+        {
+            for (var city = 0; city < 3; city++)
+            {
+                var vertex = Enumerable.Range(0, state.Board.Topology.VertexCount)
+                    .First(index => state.Board.CanPlaceSettlement(index, player));
+                state.Board.VertexOccupancy[vertex] = new VertexOccupancy(BuildingType.City, player);
+            }
+            state._devCards[player, (int)DevCardType.VictoryPoint] = 2;
+        }
+        var sections = state.SerializeHumanReadable().Split('|');
+        sections[3] = "+t";
+        sections[4] = "-+";
+        var ready = CatanState.DeserializeHumanReadable(config, 3, string.Join('|', sections));
+
+        Assert.That(ready.VictoryPointsFor(1), Is.EqualTo(10));
+        Assert.That(ready.VictoryPointsFor(2), Is.EqualTo(10));
+        ready.RefreshVictory();
+        Assert.That(ready.WinnerPlayer, Is.EqualTo(2));
+        Assert.That(ready.TerminalUtilities(), Is.EqualTo(new[] { 0.0, 1.0, 0.0 }));
     }
 
     [Test]
@@ -218,31 +269,49 @@ public class CatanStateTests
     }
 
     [Test]
-    public void SevenRoll_DiscardsHalf_WhenAboveThreshold()
+    public void SevenRoll_SkipsThresholdAndResumesTheTurnOwnerAfterPrivateDiscards()
     {
         var state = ReachPreRoll(new Gimbur.CatanState(GameConfig.Standard, 3, new Random(42)));
         var serialized = state.SerializeHumanReadable();
         for (var player = 1; player <= 3; player++)
         {
-            serialized = SetResource(serialized, state, player, ResourceType.Wood, 8);
-            serialized = SetResource(serialized, state, player, ResourceType.Brick, 0);
+            serialized = SetResource(serialized, state, player, ResourceType.Wood, player == 1 ? 7 : 0);
+            serialized = SetResource(serialized, state, player, ResourceType.Brick, player == 2 ? 5 : 0);
             serialized = SetResource(serialized, state, player, ResourceType.Sheep, 0);
-            serialized = SetResource(serialized, state, player, ResourceType.Wheat, 0);
-            serialized = SetResource(serialized, state, player, ResourceType.Ore, 0);
+            serialized = SetResource(serialized, state, player, ResourceType.Wheat, player == 2 ? 4 : 0);
+            serialized = SetResource(serialized, state, player, ResourceType.Ore, player == 3 ? 8 : 0);
         }
 
         var loaded = Gimbur.CatanState.DeserializeHumanReadable(GameConfig.Standard, 3, serialized);
-        var (beforeSeven, next) = ReachAfterSevenRoll(loaded);
+        var next = (CatanState)new RollDiceAction(loaded).Outcomes()[5].Item2;
+        Assert.That(next.Stage, Is.EqualTo(TurnStage.ChooseDiscard));
+        Assert.That(next.CurrentPlayer, Is.EqualTo(2));
+        Assert.That(next.TurnOwner, Is.EqualTo(1));
+        Assert.That(next.DiscardRemaining, Is.EqualTo(4));
+        Assert.That(GetCatanActions(next).OfType<DiscardResourceAction>().Select(action => action.Resource),
+            Is.EquivalentTo(new[] { ResourceType.Wheat, ResourceType.Brick }));
+        Assert.That(() => new DiscardResourceAction(next, ResourceType.Ore).DoCoreAction(),
+            Throws.InvalidOperationException);
 
-        Assert.That(next.Stage, Is.EqualTo(TurnStage.ChooseRobberLocation));
-        for (var player = 1; player <= 3; player++)
+        next = (CatanState)new DiscardResourceAction(next, ResourceType.Brick).DoCoreAction();
+        var restored = CatanState.DeserializeCompact(GameConfig.Standard, 3, next.SerializeCompact());
+        Assert.That(restored, Is.EqualTo(next));
+        for (var index = 0; index < 3; index++)
+            restored = (CatanState)new DiscardResourceAction(restored, ResourceType.Wheat).DoCoreAction();
+        Assert.That(restored.CurrentPlayer, Is.EqualTo(3));
+        Assert.That(restored.DiscardRemaining, Is.EqualTo(4));
+        for (var index = 0; index < 4; index++)
+            restored = (CatanState)new DiscardResourceAction(restored, ResourceType.Ore).DoCoreAction();
+
+        Assert.Multiple(() =>
         {
-            var before = beforeSeven.TotalResourceCards(player);
-            var expected = before > GameConfig.Standard.DiscardThreshold
-                ? before - (before / 2)
-                : before;
-            Assert.That(next.TotalResourceCards(player), Is.EqualTo(expected));
-        }
+            Assert.That(restored.CurrentPlayer, Is.EqualTo(1));
+            Assert.That(restored.Stage, Is.EqualTo(TurnStage.ChooseRobberLocation));
+            Assert.That(restored.TotalResourceCards(1), Is.EqualTo(7));
+            Assert.That(restored.TotalResourceCards(2), Is.EqualTo(5));
+            Assert.That(restored.TotalResourceCards(3), Is.EqualTo(4));
+            Assert.That(restored.ResourceCountInBank(ResourceType.Ore), Is.EqualTo(15));
+        });
     }
 
     [Test]
@@ -511,7 +580,7 @@ public class CatanStateTests
                 return working;
             }
 
-            if (working.Stage is TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
+            if (working.Stage is TurnStage.ChooseDiscard or TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
             {
                 working = ResolveRobberStages(working);
                 return working;
@@ -530,6 +599,8 @@ public class CatanStateTests
             var beforeRoll = working;
             var roll = GetCatanActions(working).Single(a => a is Gimbur.RollDiceAction);
             working = (Gimbur.CatanState)roll.DoCoreAction();
+            while (working.Stage == TurnStage.ChooseDiscard)
+                working = (CatanState)GetCatanActions(working).First().DoCoreAction();
             if (working.Stage == TurnStage.ChooseRobberLocation)
             {
                 return (beforeRoll, working);
@@ -549,7 +620,7 @@ public class CatanStateTests
     private static Gimbur.CatanState ResolveRobberStages(Gimbur.CatanState state)
     {
         var working = state;
-        while (working.Stage is TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
+        while (working.Stage is TurnStage.ChooseDiscard or TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
         {
             var action = GetCatanActions(working).First();
             working = (Gimbur.CatanState)action.DoCoreAction();

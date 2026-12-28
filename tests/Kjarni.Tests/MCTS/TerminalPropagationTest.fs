@@ -21,6 +21,7 @@ type simple_det(target: ICoreState) =
 /// A state whose Actions() returns a single deterministic action to a target.
 type det_state(playerTurn, hash, target: ICoreState) =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
@@ -33,6 +34,7 @@ type det_state(playerTurn, hash, target: ICoreState) =
 /// A state with no actions (terminal game state).
 type terminal_game_state(playerTurn, hash) =
     interface ICoreState with
+        member _.TerminalUtilities() = oneHotOutcome(playerTurn, 2)
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
@@ -48,6 +50,7 @@ type terminal_game_state(playerTurn, hash) =
 /// A state with multiple deterministic actions, each pointing to a target.
 type multi_det_state(playerTurn, hash, targets: ICoreState list) =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0

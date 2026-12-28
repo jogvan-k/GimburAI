@@ -11,6 +11,10 @@ namespace Gimbur;
 /// </summary>
 internal static class CatanStateSerializer
 {
+    public static int CompactTokenCount(BoardTopology topology, int playerCount) =>
+        3 * topology.TileCount + 2 * topology.VertexCount + topology.EdgeCount + topology.PortCount
+        + 11 * playerCount + 21;
+
     public static string SerializeHumanReadable(CatanState state)
     {
         var sb = new StringBuilder(320);
@@ -102,7 +106,7 @@ internal static class CatanStateSerializer
             for (var card = 0; card < CatanState.DevCardCount; card++)
             {
                 var count = state._devCards[player, card];
-                if (player == state.CurrentPlayer)
+                if (player == state.TurnOwner)
                 {
                     count -= state._newDevCardsThisTurn[card];
                 }
@@ -120,21 +124,7 @@ internal static class CatanStateSerializer
         }
 
 
-        // Section 12: Pending staged-action state (5 chars)
-        // Char 1: pending road building placements for current player (0-2, CrockfordBase32)
-        // Char 2: post-dev-card return stage, or '_' for null
-        sb.Append('|');
-        sb.Append(CrockfordBase32.Encode(state._pendingRoadBuildingPlacements[state.CurrentPlayer]));
-        sb.Append(state._postDevCardStage.HasValue
-            ? StateToken.EncodeTurnStage(state._postDevCardStage.Value)
-            : '_');
-        sb.Append(state._pendingBankTradeGive.HasValue
-            ? StateToken.EncodeResource(state._pendingBankTradeGive.Value)
-            : '_');
-        sb.Append(state._pendingYearOfPlentyFirst.HasValue
-            ? StateToken.EncodeResource(state._pendingYearOfPlentyFirst.Value)
-            : '_');
-        sb.Append(state._devCardPlayedThisTurn ? '1' : '0');
+        AppendStagedAction(sb, state);
 
         // Section 13: Remaining development card deck (5 chars)
         sb.Append('|');
@@ -165,6 +155,9 @@ internal static class CatanStateSerializer
             throw new InvalidOperationException(
                 $"Serialized state has {sections.Length} sections, expected 14.");
         }
+        if (sections[2].Length != 1 || sections[3].Length != 2 || sections[4].Length != 2
+            || sections[11].Length != 5 || sections[13].Length != 1)
+            throw new InvalidOperationException("Serialized state has an invalid fixed-width section.");
 
         var topology = config.Map.Topology;
 
@@ -200,14 +193,22 @@ internal static class CatanStateSerializer
 
         // Section 3: Robber (single char)
         var robberTile = CrockfordBase32.Decode(sections[2][0]);
+        if (robberTile >= topology.TileCount)
+            throw new InvalidOperationException("Robber tile is outside the configured topology.");
 
         // Section 4: Current Turn (player + stage)
         var currentPlayer = StateToken.DecodePlayer(sections[3][0]);
         var stage = StateToken.DecodeTurnStage(sections[3][1]);
+        var resolution = sections[11];
+        var turnOwner = stage == TurnStage.ChooseDiscard ? StateToken.DecodePlayer(resolution[1]) : currentPlayer;
+        if (currentPlayer < 1 || currentPlayer > playerCount || turnOwner < 1 || turnOwner > playerCount)
+            throw new InvalidOperationException("Decision-maker or turn owner is outside the configured seat range.");
 
         // Section 5: Longest Road / Largest Army (2 chars)
         var longestRoadOwner = StateToken.DecodePlayer(sections[4][0]);
         var largestArmyOwner = StateToken.DecodePlayer(sections[4][1]);
+        if (longestRoadOwner > playerCount || largestArmyOwner > playerCount)
+            throw new InvalidOperationException("Award owner is outside the configured seat range.");
 
         // Section 6: Vertices — 2 chars each (building + player)
         if (sections[5].Length != topology.VertexCount * 2)
@@ -221,6 +222,8 @@ internal static class CatanStateSerializer
         {
             var building = StateToken.DecodeBuilding(sections[5][vi * 2]);
             var player = StateToken.DecodePlayer(sections[5][(vi * 2) + 1]);
+            if (player > playerCount || (player == 0) != (building == BuildingType.None))
+                throw new InvalidOperationException($"Invalid building owner at vertex {vi}.");
             vertices[vi] = new VertexOccupancy(building, player);
         }
 
@@ -234,7 +237,10 @@ internal static class CatanStateSerializer
         var edges = new EdgeOccupancy[topology.EdgeCount];
         for (var ei = 0; ei < topology.EdgeCount; ei++)
         {
-            edges[ei] = new EdgeOccupancy(StateToken.DecodePlayer(sections[6][ei]));
+            var player = StateToken.DecodePlayer(sections[6][ei]);
+            if (player > playerCount)
+                throw new InvalidOperationException($"Invalid road owner at edge {ei}.");
+            edges[ei] = new EdgeOccupancy(player);
         }
 
         // Section 8: Per-Player Resources (5 chars per player, '/' between players)
@@ -310,7 +316,7 @@ internal static class CatanStateSerializer
         // (section 10 has them subtracted).
         for (var card = 0; card < CatanState.DevCardCount; card++)
         {
-            devCards[currentPlayer, card] += newDevCardsThisTurn[card];
+            devCards[turnOwner, card] += newDevCardsThisTurn[card];
         }
 
         var setup = new BoardSetup(topology, [.. tileResources], [.. tileNumbers], [.. ports], robberTile);
@@ -330,18 +336,32 @@ internal static class CatanStateSerializer
             deck[card] = CrockfordBase32.Decode(sections[12][card]);
 
         var winnerPlayer = StateToken.DecodePlayer(sections[13][0]);
+        if (winnerPlayer > playerCount)
+            throw new InvalidOperationException("Winner is outside the configured seat range.");
 
-        // Section 12: Dev Card Resolution State (optional, 2 chars)
+        // Section 12: Pending staged-action state (5 chars).
         var pendingRoadBuildingPlacements = new int[playerCount + 1];
         TurnStage? postDevCardStage = null;
-        var roadBuildingSection = sections[11];
-        pendingRoadBuildingPlacements[currentPlayer] = CrockfordBase32.Decode(roadBuildingSection[0]);
-        postDevCardStage = roadBuildingSection[1] == '_' ? null : StateToken.DecodeTurnStage(roadBuildingSection[1]);
-        ResourceType? pendingBankTradeGive = roadBuildingSection[2] == '_'
-            ? null : StateToken.DecodeResource(roadBuildingSection[2]);
-        ResourceType? pendingYearOfPlentyFirst = roadBuildingSection[3] == '_'
-            ? null : StateToken.DecodeResource(roadBuildingSection[3]);
-        var devCardPlayedThisTurn = roadBuildingSection[4] switch
+        ResourceType? pendingBankTradeGive = null;
+        ResourceType? pendingYearOfPlentyFirst = null;
+        var discardRemaining = 0;
+        if (stage == TurnStage.ChooseDiscard)
+        {
+            discardRemaining = CrockfordBase32.Decode(resolution[0]) + 32 * CrockfordBase32.Decode(resolution[2]);
+            var held = Enumerable.Range(0, CatanState.ResourceCount).Sum(index => resources[currentPlayer, index]);
+            if (discardRemaining < 1 || discardRemaining > held
+                || discardRemaining > config.ResourceCardsPerType * CatanState.ResourceCount / 2
+                || resolution[3] != '_')
+                throw new InvalidOperationException("Invalid pending discard state.");
+        }
+        else
+        {
+            pendingRoadBuildingPlacements[currentPlayer] = CrockfordBase32.Decode(resolution[0]);
+            postDevCardStage = resolution[1] == '_' ? null : StateToken.DecodeTurnStage(resolution[1]);
+            pendingBankTradeGive = resolution[2] == '_' ? null : StateToken.DecodeResource(resolution[2]);
+            pendingYearOfPlentyFirst = resolution[3] == '_' ? null : StateToken.DecodeResource(resolution[3]);
+        }
+        var devCardPlayedThisTurn = resolution[4] switch
         {
             '0' => false,
             '1' => true,
@@ -369,7 +389,9 @@ internal static class CatanStateSerializer
             pendingBankTradeGive,
             pendingYearOfPlentyFirst,
             devCardPlayedThisTurn,
-            vertexPlacementRound: InferPlacementRounds(topology.VertexCount, vertices, stage));
+            vertexPlacementRound: InferPlacementRounds(topology.VertexCount, vertices, stage),
+            turnOwner: turnOwner,
+            discardRemaining: discardRemaining);
 
         return state;
     }
@@ -408,6 +430,8 @@ internal static class CatanStateSerializer
         }
 
         var topology = config.Map.Topology;
+        if (compact.Length != CompactTokenCount(topology, playerCount))
+            throw new InvalidOperationException("Compact state has the wrong number of tokens for this preset.");
         var pos = 0;
 
         // Section 1: Tiles — 3*TileCount chars
@@ -639,7 +663,7 @@ internal static class CatanStateSerializer
             for (var card = 0; card < CatanState.DevCardCount; card++)
             {
                 var count = state._devCards[player, card];
-                if (player == state.CurrentPlayer)
+                if (player == state.TurnOwner)
                 {
                     count -= state._newDevCardsThisTurn[card];
                 }
@@ -657,19 +681,7 @@ internal static class CatanStateSerializer
         }
 
 
-        // Section 12: Pending staged-action state (5 chars)
-        sb.Append('|');
-        sb.Append(CrockfordBase32.Encode(state._pendingRoadBuildingPlacements[state.CurrentPlayer]));
-        sb.Append(state._postDevCardStage.HasValue
-            ? StateToken.EncodeTurnStage(state._postDevCardStage.Value)
-            : '_');
-        sb.Append(state._pendingBankTradeGive.HasValue
-            ? StateToken.EncodeResource(state._pendingBankTradeGive.Value)
-            : '_');
-        sb.Append(state._pendingYearOfPlentyFirst.HasValue
-            ? StateToken.EncodeResource(state._pendingYearOfPlentyFirst.Value)
-            : '_');
-        sb.Append(state._devCardPlayedThisTurn ? '1' : '0');
+        AppendStagedAction(sb, state);
 
         // Section 13: Remaining development card deck
         sb.Append('|');
@@ -680,6 +692,27 @@ internal static class CatanStateSerializer
         sb.Append('|');
         sb.Append(StateToken.EncodePlayer(state.WinnerPlayer));
         return sb.ToString();
+    }
+
+    private static void AppendStagedAction(StringBuilder sb, CatanState state)
+    {
+        sb.Append('|');
+        if (state.Stage == TurnStage.ChooseDiscard)
+        {
+            // Fixed-width stage-specific encoding: low digit, turn owner, high digit, reserved, dev flag.
+            sb.Append(CrockfordBase32.Encode(state.DiscardRemaining % 32));
+            sb.Append(StateToken.EncodePlayer(state.TurnOwner));
+            sb.Append(CrockfordBase32.Encode(state.DiscardRemaining / 32));
+            sb.Append('_');
+        }
+        else
+        {
+            sb.Append(CrockfordBase32.Encode(state._pendingRoadBuildingPlacements[state.CurrentPlayer]));
+            sb.Append(state._postDevCardStage is { } stage ? StateToken.EncodeTurnStage(stage) : '_');
+            sb.Append(state._pendingBankTradeGive is { } give ? StateToken.EncodeResource(give) : '_');
+            sb.Append(state._pendingYearOfPlentyFirst is { } first ? StateToken.EncodeResource(first) : '_');
+        }
+        sb.Append(state._devCardPlayedThisTurn ? '1' : '0');
     }
 
     /// <summary>

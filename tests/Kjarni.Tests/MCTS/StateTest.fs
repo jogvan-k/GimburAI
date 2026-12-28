@@ -11,7 +11,8 @@ open FsUnit
 
 type terminalState(winner: Player) =
     interface ICoreState with
-        member _.PlayerTurn = winner
+        member _.PlayerTurn = Player.Player1
+        member _.TerminalUtilities() = oneHotOutcome(winner, 2)
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
         member _.Actions() = Array.empty
@@ -28,6 +29,7 @@ type stochasticRootAction() =
 
 type rootState() =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = Player.Player1
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
@@ -41,6 +43,7 @@ type forcedLoopAction(state: ICoreState) =
 
 type forcedLoopState() as this =
     interface ICoreState with
+        member _.TerminalUtilities() = invalidOp "Expected a live state"
         member _.PlayerTurn = Player.Player1
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0

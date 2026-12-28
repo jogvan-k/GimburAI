@@ -1,19 +1,36 @@
 module Kjarni.MCTS.AI
 
 open System.Diagnostics
+open System.Threading
 open Kjarni
 open Kjarni.Algorithms
 open Kjarni.MCTS.Algorithm
 open Kjarni.MCTS.Types
 
-type MonteCarloTreeSearch(config: MCTSConfig) =
+type MonteCarloTreeSearch(config: MCTSConfig, searchRandom: System.Random) =
     let mutable _logInfos: LogInfo list = List.empty
+    let mutable _running = 0
 
-    member _.RunSimulation (root : MCTSState) =
+    new(config) = MonteCarloTreeSearch(config, System.Random.Shared)
+
+    member this.RunSimulation (root : MCTSState) =
+        this.RunSimulation(root, CancellationToken.None)
+
+    member this.RunSimulation (root: MCTSState, cancellation: CancellationToken) =
+        if Interlocked.CompareExchange(&_running, 1, 0) <> 0 then
+            invalidOp "This search instance is already running."
+        try
+            if not (root.TryBeginSearch()) then
+                invalidOp "This search root is already in use."
+            try this.RunOwnedSimulation(root, cancellation)
+            finally root.EndSearch()
+        finally Volatile.Write(&_running, 0)
+
+    member private _.RunOwnedSimulation (root: MCTSState, cancellation: CancellationToken) =
         let timer = Stopwatch.StartNew()
 
         let (result, priorStats, leafStats) =
-            search (
+            searchWithRandom searchRandom cancellation (
                 root,
                 config.MaxSimulations,
                 timer,

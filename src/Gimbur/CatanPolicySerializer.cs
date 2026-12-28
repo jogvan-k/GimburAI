@@ -5,6 +5,7 @@ namespace Gimbur;
 /// <summary>Current-only fixed complete-policy vocabulary for Catan actions.</summary>
 public sealed class CatanPolicySerializer
 {
+    public const string SchemaId = "complete-policy-v1";
     public const int ResourceCount = 5;
     public const int BuyTradeCount = 5;
     public const int PlayDevCardCount = 4;
@@ -39,6 +40,7 @@ public sealed class CatanPolicySerializer
         ChooseBankTradeReceiveAction choice => ResourceIndex(choice.Resource),
         ChooseMonopolyResourceAction choice => ResourceIndex(choice.Resource),
         ChooseYearOfPlentyResourceAction choice => ResourceIndex(choice.Resource),
+        DiscardResourceAction discard => ResourceIndex(discard.Resource),
         BuyRoadAction => BuyTradeOffset,
         BuySettlementAction => BuyTradeOffset + 1,
         UpgradeCityAction => BuyTradeOffset + 2,

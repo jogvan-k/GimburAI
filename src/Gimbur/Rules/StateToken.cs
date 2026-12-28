@@ -225,6 +225,7 @@ public static class StateToken
         TurnStage.ChooseMonopolyResource => 'm',
         TurnStage.ChooseYearOfPlentyFirst => 'j',
         TurnStage.ChooseYearOfPlentySecond => 'k',
+        TurnStage.ChooseDiscard => 'd',
         _ => throw new ArgumentOutOfRangeException(nameof(stage), stage,
             "Unknown turn stage."),
     };
@@ -249,6 +250,7 @@ public static class StateToken
         'm' => TurnStage.ChooseMonopolyResource,
         'j' => TurnStage.ChooseYearOfPlentyFirst,
         'k' => TurnStage.ChooseYearOfPlentySecond,
+        'd' => TurnStage.ChooseDiscard,
         _ => throw new ArgumentOutOfRangeException(nameof(c), c,
             "Not a valid turn stage character."),
     };

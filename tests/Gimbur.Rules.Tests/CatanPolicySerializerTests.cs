@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Gimbur.Cli;
 using Gimbur.Rules;
@@ -69,10 +71,20 @@ internal sealed class CatanPolicySerializerTests
         });
     }
 
-    [Test]
-    public void ConstructedStages_HaveUniqueLegalPolicyIndices_AndCoverActionClasses()
+    [TestCase("mini", 2)]
+    [TestCase("small", 2)]
+    [TestCase("small", 3)]
+    [TestCase("standard", 3)]
+    [TestCase("standard", 4)]
+    public void ConstructedStages_HaveUniqueLegalPolicyIndices_AndCoverActionClasses(string map, int seats)
     {
-        var settlement = new CatanState(GameConfig.Standard, 3, new Random(123));
+        var config = map switch
+        {
+            "mini" => GameConfig.Mini,
+            "small" => GameConfig.Small,
+            _ => GameConfig.Standard,
+        };
+        var settlement = new CatanState(config, seats, new Random(123));
         var road = Apply(settlement, Actions(settlement).First());
         var preRoll = ReachPreRoll(settlement);
         var buildTrade = ReachBuildTradeWithResourcesAndDevCards(preRoll);
@@ -89,12 +101,15 @@ internal sealed class CatanPolicySerializerTests
         var upgradeCity = Apply(buildTrade, Actions(buildTrade).OfType<UpgradeCityAction>().Single());
         var roadBuilding = Apply(buildTrade,
             Actions(buildTrade).OfType<PlayRoadBuildingAction>().Single());
-        var victim = ReachRobberVictimChoice(robber);
-        var states = new[]
+        var beforeDiscard = Apply(buildTrade, new EndTurnAction(buildTrade));
+        var discard = (CatanState)new RollDiceAction(beforeDiscard).Outcomes()[5].Item2;
+        var states = new List<CatanState>
         {
             settlement, road, preRoll, buildTrade, tradeGive, tradeReceive, monopoly,
-            plentyFirst, plentySecond, robber, buyRoad, buySettlement, upgradeCity, roadBuilding, victim,
+            plentyFirst, plentySecond, robber, buyRoad, buySettlement, upgradeCity, roadBuilding, discard,
         };
+        if (seats > 2)
+            states.Add(ReachRobberVictimChoice(robber));
 
         foreach (var state in states)
         {
@@ -107,9 +122,68 @@ internal sealed class CatanPolicySerializerTests
         var covered = states.SelectMany(Actions).Select(action => action.GetType()).ToHashSet();
         var expected = typeof(CatanAction).Assembly.GetTypes()
             .Where(type => type.IsSealed && type.IsSubclassOf(typeof(CatanAction)))
+            .Where(type => seats > 2 || type != typeof(ChooseRobberVictimAction))
             .ToArray();
         Assert.That(covered, Is.SupersetOf(expected));
+        if (Environment.GetEnvironmentVariable("GIMBUR_WIRE_FIXTURES") is { Length: > 0 } directory)
+            WriteWireFixture(directory, map, seats, states);
     }
+
+    private static void WriteWireFixture(string directory, string map, int seats, List<CatanState> states)
+    {
+        var topology = states[0].Board.Topology;
+        var rotations = BoardSymmetry.GetPermutations(topology);
+        var policy = new CatanPolicySerializer(topology, seats);
+        var entries = states.Select(state =>
+        {
+            var values = Enumerable.Range(1, seats).Select(seat => 2.0 * seat / (seats * (seats + 1))).ToArray();
+            var actions = Actions(state);
+            var restored = CatanState.DeserializeCompact(state.Config, seats, state.SerializeCompact());
+            Assert.That(Actions(restored), Is.EqualTo(actions));
+            var restoredActions = Actions(restored);
+            var board = state.SerializeBoard();
+            var decision = state.SerializeStateOnly();
+            return new
+            {
+                actor = state.CurrentPlayer,
+                turnOwner = state.TurnOwner,
+                stage = StateToken.EncodeTurnStage(state.Stage).ToString(),
+                state = state.SerializeHumanReadable(),
+                rotatedBoards = rotations.Select(rotation => BoardSymmetry.PermuteBoard(board, rotation)),
+                rotatedStates = rotations.Select(rotation => BoardSymmetry.PermuteState(decision, rotation)),
+                values,
+                canonicalValues = values.Skip(state.CurrentPlayer - 1).Concat(values.Take(state.CurrentPlayer - 1)),
+                actions = actions.Select((action, index) =>
+                {
+                    var outcomes = OutcomeHashes(action);
+                    Assert.That(OutcomeHashes(restoredActions[index]), Is.EqualTo(outcomes));
+                    var policyIndex = policy.IndexOf(state, action);
+                    return new
+                    {
+                        name = SimulationRunner.DescribeAction(action),
+                        policyIndex,
+                        rotatedNames = rotations.Select(rotation => SimulationRunner.TransformActionDescription(
+                            SimulationRunner.DescribeAction(action), rotation)),
+                        rotatedIndices = rotations.Select(rotation => policy.TransformIndex(policyIndex, rotation)),
+                        outcomes = outcomes.Select(outcome => new { outcome.Weight, outcome.Hash }),
+                    };
+                }),
+            };
+        });
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, $"{map}_{seats}p.json");
+        File.WriteAllText(path, JsonSerializer.Serialize(new { rulesId = GameConfig.RulesId, entries }));
+    }
+
+    private static (int Weight, string Hash)[] OutcomeHashes(CatanAction action) => action switch
+    {
+        CatanStochasticAction chance => chance.Outcomes()
+            .Select(outcome => (outcome.Item1, StateHash((CatanState)outcome.Item2))).ToArray(),
+        _ => [(1, StateHash((CatanState)action.DoCoreAction()))],
+    };
+
+    private static string StateHash(CatanState state) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(state.SerializeCompact())));
 
     [Test]
     public void Symmetry_TransformsOnlySpatialSegments()
@@ -254,26 +328,33 @@ internal sealed class CatanPolicySerializerTests
             .First(outcome => outcome.Stage == TurnStage.BuildTrade);
         var sections = state.SerializeHumanReadable().Split('|');
         var resources = sections[7].Split('/');
-        var abundant = CrockfordBase32.Encode(20);
+        var abundant = CrockfordBase32.Encode(8);
         resources[state.CurrentPlayer - 1] = new string(abundant, 5);
         sections[7] = string.Join('/', resources);
         var cards = sections[9].Split('/');
         cards[state.CurrentPlayer - 1] = "10111";
         sections[9] = string.Join('/', cards);
         return CatanState.DeserializeHumanReadable(
-            GameConfig.Standard, state.PlayerCount, string.Join('|', sections));
+            state.Config, state.PlayerCount, string.Join('|', sections));
     }
 
     private static CatanState ReachRobberVictimChoice(CatanState robber)
     {
-        var tile = Enumerable.Range(0, robber.Board.Topology.TileCount).First(tileIndex =>
-            tileIndex != robber.Board.RobberTile
-            && robber.Board.Topology.TileVertices[tileIndex]
-                .Select(vertex => robber.Board.VertexOccupancy[vertex].Player)
-                .Where(player => player != 0 && player != robber.CurrentPlayer)
-                .Distinct().Count() >= 2);
+        var tile = Enumerable.Range(0, robber.Board.Topology.TileCount)
+            .First(tileIndex => tileIndex != robber.Board.RobberTile);
         var sections = robber.SerializeHumanReadable().Split('|');
         var resources = sections[7].Split('/');
+        var vertices = sections[5].ToCharArray();
+        var tileVertices = robber.Board.Topology.TileVertices[tile];
+        var victims = Enumerable.Range(1, robber.PlayerCount)
+            .Where(player => player != robber.CurrentPlayer).Take(2).ToArray();
+        for (var i = 0; i < victims.Length; i++)
+        {
+            var vertex = tileVertices[i * 3] * 2;
+            vertices[vertex] = 'v';
+            vertices[vertex + 1] = StateToken.EncodePlayer(victims[i]);
+        }
+        sections[5] = new string(vertices);
         for (var player = 1; player <= robber.PlayerCount; player++)
         {
             if (player != robber.CurrentPlayer)
@@ -281,7 +362,7 @@ internal sealed class CatanPolicySerializerTests
         }
         sections[7] = string.Join('/', resources);
         var loaded = CatanState.DeserializeHumanReadable(
-            GameConfig.Standard, robber.PlayerCount, string.Join('|', sections));
+            robber.Config, robber.PlayerCount, string.Join('|', sections));
         return Apply(loaded, new ChooseRobberTileAction(loaded, tile));
     }
 

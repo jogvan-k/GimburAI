@@ -344,6 +344,25 @@ public class ActionMechanicsTests
         Assert.That(working.Actions(), Is.Empty);
     }
 
+    [Test]
+    public void VictoryDetection_OffTurnRoadOwnerWinsOnlyWhenTheirTurnBegins()
+    {
+        var state = ReachBuildTrade(new CatanState(GameConfig.Standard, 3, new Random(42)));
+        var nextPlayer = (state.TurnOwner % state.PlayerCount) + 1;
+        var serialized = SetDevCard(state.SerializeHumanReadable(), state, nextPlayer,
+            DevCardType.VictoryPoint, 8);
+        var sections = serialized.Split('|');
+        sections[4] = $"{StateToken.EncodePlayer(nextPlayer)}{sections[4][1]}";
+        var restored = CatanState.DeserializeHumanReadable(GameConfig.Standard, 3, string.Join('|', sections));
+
+        restored.RefreshVictory();
+        Assert.That(restored.VictoryPointsFor(nextPlayer), Is.GreaterThanOrEqualTo(10));
+        Assert.That(restored.WinnerPlayer, Is.Zero);
+        var next = (CatanState)new EndTurnAction(restored).DoCoreAction();
+        Assert.That(next.WinnerPlayer, Is.EqualTo(nextPlayer));
+        Assert.That(next.TerminalUtilities()[nextPlayer - 1], Is.EqualTo(1.0));
+    }
+
     // ── Resource production: cities produce 2x ──────────────────────
 
     [Test]
@@ -812,7 +831,7 @@ public class ActionMechanicsTests
                 return working;
             }
 
-            if (working.Stage is TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
+            if (working.Stage is TurnStage.ChooseDiscard or TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
             {
                 working = ResolveRobberStages(working);
                 return working;
@@ -839,7 +858,7 @@ public class ActionMechanicsTests
                 return working;
             }
 
-            if (working.Stage is TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
+            if (working.Stage is TurnStage.ChooseDiscard or TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
             {
                 working = ResolveRobberStages(working);
                 return working;
@@ -869,7 +888,7 @@ public class ActionMechanicsTests
     private static Gimbur.CatanState ResolveRobberStages(Gimbur.CatanState state)
     {
         var working = state;
-        while (working.Stage is TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
+        while (working.Stage is TurnStage.ChooseDiscard or TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
         {
             var action = GetCatanActions(working).First();
             working = (Gimbur.CatanState)action.DoCoreAction();
@@ -880,26 +899,12 @@ public class ActionMechanicsTests
 
     private static (Gimbur.CatanState BeforeSeven, Gimbur.CatanState AfterSeven) ReachAfterSevenRoll(Gimbur.CatanState state)
     {
-        var working = ReachPreRoll(state);
-        for (var i = 0; i < 300; i++)
-        {
-            var beforeRoll = working;
-            var roll = GetCatanActions(working).Single(a => a is Gimbur.RollDiceAction);
-            working = (Gimbur.CatanState)roll.DoCoreAction();
-            if (working.Stage == TurnStage.ChooseRobberLocation)
-            {
-                return (beforeRoll, working);
-            }
-
-            if (working.Stage == TurnStage.BuildTrade)
-            {
-                var endTurn = GetCatanActions(working).First(a => a is Gimbur.EndTurnAction);
-                working = (Gimbur.CatanState)endTurn.DoCoreAction();
-            }
-        }
-
-        Assert.Fail("Could not reach a seven-roll robber stage.");
-        return (working, working);
+        var before = ReachPreRoll(state);
+        var working = new RollDiceAction(before).Outcomes().Select(outcome => (CatanState)outcome.Item2)
+            .Single(successor => successor.LastDiceRoll == 7);
+        while (working.Stage == TurnStage.ChooseDiscard)
+            working = (CatanState)GetCatanActions(working).First().DoCoreAction();
+        return (before, working);
     }
 
     private static Gimbur.CatanState? SkipToPlayerPreRoll(Gimbur.CatanState state, int targetPlayer)
@@ -923,7 +928,7 @@ public class ActionMechanicsTests
                 var roll = actions.Single(a => a is Gimbur.RollDiceAction);
                 working = (Gimbur.CatanState)roll.DoCoreAction();
             }
-            else if (working.Stage is TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
+            else if (working.Stage is TurnStage.ChooseDiscard or TurnStage.ChooseRobberLocation or TurnStage.ChooseRobberVictim)
             {
                 working = ResolveRobberStages(working);
             }

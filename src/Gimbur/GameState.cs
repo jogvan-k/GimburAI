@@ -5,6 +5,7 @@ namespace Gimbur;
 
 public sealed class CatanState : ICoreState
 {
+    public const string StateSchemaId = "catan-state-14-v1";
     internal const int ResourceCount = 5;
     internal const int DevCardCount = 5;
     /// Dev card types serialized in the "new this turn" section.
@@ -27,22 +28,6 @@ public sealed class CatanState : ICoreState
     /// 2 = placed during second round. Used by placement phase serialization.
     /// </summary>
     internal readonly byte[] _vertexPlacementRound;
-    private static readonly object RngLock = new();
-    private static readonly Random SharedRng = new();
-    private static readonly Dictionary<int, int> DiceRollCounts = new()
-    {
-        [2] = 1,
-        [3] = 2,
-        [4] = 3,
-        [5] = 4,
-        [6] = 5,
-        [7] = 6,
-        [8] = 5,
-        [9] = 4,
-        [10] = 3,
-        [11] = 2,
-        [12] = 1,
-    };
 
     public CatanState()
         : this(GameConfig.Standard, playerCount: 3, new Random())
@@ -63,6 +48,7 @@ public sealed class CatanState : ICoreState
         PlayerCount = playerCount;
         Board = new Board(BoardSetup.Generate(config.Map, rng), config);
         CurrentPlayer = 1;
+        TurnOwner = 1;
         Stage = TurnStage.PlaceFirstSettlement;
         TurnNumber = 0;
         PendingSettlementVertex = null;
@@ -107,12 +93,16 @@ public sealed class CatanState : ICoreState
         ResourceType? pendingBankTradeGive,
         ResourceType? pendingYearOfPlentyFirst,
         bool devCardPlayedThisTurn,
-        byte[] vertexPlacementRound)
+        byte[] vertexPlacementRound,
+        int? turnOwner = null,
+        int discardRemaining = 0)
     {
         Config = config;
         Board = board;
         PlayerCount = playerCount;
         CurrentPlayer = currentPlayer;
+        TurnOwner = turnOwner ?? currentPlayer;
+        DiscardRemaining = discardRemaining;
         Stage = stage;
         TurnNumber = turnNumber;
         PendingSettlementVertex = pendingSettlementVertex;
@@ -142,6 +132,12 @@ public sealed class CatanState : ICoreState
 
     public int CurrentPlayer { get; private set; }
 
+    /// <summary>The seat whose turn is in progress, even during another seat's decision.</summary>
+    public int TurnOwner { get; private set; }
+
+    /// <summary>Cards still owed by the current decision-maker during the discard stage.</summary>
+    public int DiscardRemaining { get; private set; }
+
     public TurnStage Stage { get; private set; }
 
     public int TurnNumber { get; private set; }
@@ -153,6 +149,15 @@ public sealed class CatanState : ICoreState
     public int LargestArmyOwner { get; private set; }
 
     public int WinnerPlayer { get; private set; }
+
+    public double[] TerminalUtilities()
+    {
+        if (WinnerPlayer < 1 || WinnerPlayer > PlayerCount)
+            throw new InvalidOperationException("No terminal outcome was adjudicated for this Catan position.");
+        var utilities = new double[PlayerCount];
+        utilities[WinnerPlayer - 1] = 1.0;
+        return utilities;
+    }
 
     public int LastDiceRoll { get; private set; }
 
@@ -171,6 +176,15 @@ public sealed class CatanState : ICoreState
         EnsureCollectableResource(resource);
         return _resources[player, ResourceToIndex(resource)];
     }
+
+    /// <summary>Number of cards of this resource currently available from the bank.</summary>
+    public int ResourceCountInBank(ResourceType resource) =>
+        ResourceBank.Available(_resources, ResourceToIndex(resource), Config.ResourceCardsPerType);
+
+    /// <summary>Whether the position's hands can be drawn from this preset's finite supply.</summary>
+    public bool HasConservedResourceSupply() => CollectableResources().All(resource =>
+        Enumerable.Range(1, PlayerCount).Sum(player => ResourceCountFor(player, resource))
+        <= Config.ResourceCardsPerType);
 
     public int TotalResourceCards(int player)
     {
@@ -209,17 +223,20 @@ public sealed class CatanState : ICoreState
 
     internal IReadOnlyList<(CatanState State, int Weight)> RollDiceOutcomes()
     {
-        var outcomes = new List<(CatanState State, int Weight)>(11);
-        foreach (var pair in DiceRollCounts)
-        {
-            outcomes.Add((ApplyRollDiceOutcome(pair.Key), pair.Value));
-        }
+        if (Stage != TurnStage.PreRoll)
+            throw new InvalidOperationException("Dice can only be rolled during pre-roll stage.");
+        var weights = ChanceRules.DiceWeights;
+        var outcomes = new (CatanState State, int Weight)[weights.Length];
+        for (var i = 0; i < weights.Length; i++)
+            outcomes[i] = (ApplyRollDiceOutcome(i + 2), weights[i]);
 
         return outcomes;
     }
 
     internal IReadOnlyList<(CatanState State, int Weight)> BuyDevCardOutcomes()
     {
+        if (Stage != TurnStage.BuildTrade)
+            throw new InvalidOperationException("Buying development cards is only allowed during build/trade stage.");
         var total = 0;
         for (var i = 0; i < DevCardCount; i++)
         {
@@ -231,19 +248,8 @@ public sealed class CatanState : ICoreState
             return [];
         }
 
-        var outcomes = new List<(CatanState State, int Weight)>(DevCardCount);
-        for (var i = 0; i < DevCardCount; i++)
-        {
-            var count = _devDeckRemaining[i];
-            if (count <= 0)
-            {
-                continue;
-            }
-
-            outcomes.Add((ApplyBuyDevCardType((DevCardType)i), count));
-        }
-
-        return outcomes;
+        return [.. ChanceRules.Cards(DevCardCount, card => _devDeckRemaining[card])
+            .Select(card => (ApplyBuyDevCardType((DevCardType)card.Card), card.Weight))];
     }
 
     internal IReadOnlyList<(CatanState State, int Weight)> ChooseRobberTileOutcomes(int tileIndex)
@@ -290,26 +296,10 @@ public sealed class CatanState : ICoreState
 
     private IReadOnlyList<(CatanState State, int Weight)> ChooseRobberTileVictimStealOutcomes(int tileIndex, int victim)
     {
-        var outcomes = new List<(CatanState State, int Weight)>();
-        var victimTotal = TotalResourceCards(victim);
-        if (victimTotal <= 0)
-        {
-            outcomes.Add((ApplyChooseRobberTileNoSteal(tileIndex), 1));
-            return outcomes;
-        }
-
-        for (var i = 0; i < ResourceCount; i++)
-        {
-            var count = _resources[victim, i];
-            if (count <= 0)
-            {
-                continue;
-            }
-
-            outcomes.Add((ApplyChooseRobberTileSteal(tileIndex, victim, i), count));
-        }
-
-        return outcomes;
+        if (TotalResourceCards(victim) <= 0)
+            return [(ApplyChooseRobberTileNoSteal(tileIndex), 1)];
+        return [.. ChanceRules.Cards(ResourceCount, card => _resources[victim, card])
+            .Select(card => (ApplyChooseRobberTileSteal(tileIndex, victim, card.Card), card.Weight))];
     }
 
     internal IReadOnlyList<(CatanState State, int Weight)> PlayKnightOutcomes()
@@ -383,6 +373,12 @@ public sealed class CatanState : ICoreState
 
                 break;
 
+            case TurnStage.ChooseDiscard:
+                foreach (var resource in CollectableResources())
+                    if (ResourceCountFor(CurrentPlayer, resource) > 0)
+                        actions.Add(new DiscardResourceAction(this, resource));
+                break;
+
             case TurnStage.ChooseRobberVictim:
                 foreach (var victim in LegalRobberVictims())
                 {
@@ -449,7 +445,7 @@ public sealed class CatanState : ICoreState
                 }
                 break;
             case TurnStage.ChooseBankTradeReceive:
-                foreach (var resource in CollectableResources().Where(r => r != _pendingBankTradeGive))
+                foreach (var resource in BankResources().Where(r => r != _pendingBankTradeGive))
                 {
                     actions.Add(new ChooseBankTradeReceiveAction(this, resource));
                 }
@@ -462,7 +458,7 @@ public sealed class CatanState : ICoreState
                 break;
             case TurnStage.ChooseYearOfPlentyFirst:
             case TurnStage.ChooseYearOfPlentySecond:
-                foreach (var resource in CollectableResources())
+                foreach (var resource in BankResources())
                 {
                     actions.Add(new ChooseYearOfPlentyResourceAction(this, resource));
                 }
@@ -489,9 +485,6 @@ public sealed class CatanState : ICoreState
         {
             PlaceSettlementAction a => ApplySettlement(a.VertexIndex),
             PlaceRoadAction a => ApplyRoad(a.EdgeIndex),
-            RollDiceAction => ApplyRollDice(),
-            ChooseRobberTileAction a => ApplyChooseRobberTile(a.TileIndex),
-            ChooseRobberVictimAction a => ApplyChooseRobberVictim(a.VictimPlayer),
             PlaceCityAction a => ApplyPlaceCity(a.VertexIndex),
             BuyRoadAction => ApplyBuyRoad(),
             BuySettlementAction => ApplyBuySettlement(),
@@ -499,13 +492,13 @@ public sealed class CatanState : ICoreState
             TradeWithBankAction => ApplyTradeWithBank(),
             ChooseBankTradeGiveAction a => ApplyChooseBankTradeGive(a.Resource),
             ChooseBankTradeReceiveAction a => ApplyChooseBankTradeReceive(a.Resource),
-            BuyDevCardAction => ApplyBuyDevCard(),
             PlayKnightAction => ApplyPlayKnight(),
             PlayRoadBuildingAction => ApplyPlayRoadBuilding(),
             PlayMonopolyAction => ApplyPlayMonopoly(),
             ChooseMonopolyResourceAction a => ApplyChooseMonopolyResource(a.Resource),
             PlayYearOfPlentyAction => ApplyPlayYearOfPlenty(),
             ChooseYearOfPlentyResourceAction a => ApplyChooseYearOfPlentyResource(a.Resource),
+            DiscardResourceAction a => ApplyDiscard(a.Resource),
             EndTurnAction => ApplyEndTurn(),
             _ => throw new InvalidOperationException($"Unsupported action type: {action.GetType().Name}"),
         };
@@ -565,7 +558,8 @@ public sealed class CatanState : ICoreState
         }
 
         if (!string.Equals(SerializeHumanReadable(), other.SerializeHumanReadable(), StringComparison.Ordinal)
-            || TurnNumber != other.TurnNumber
+            || TurnNumber != other.TurnNumber || TurnOwner != other.TurnOwner
+            || DiscardRemaining != other.DiscardRemaining
             || WinnerPlayer != other.WinnerPlayer)
         {
             return false;
@@ -605,6 +599,8 @@ public sealed class CatanState : ICoreState
         var hash = new HashCode();
         hash.Add(PlayerCount);
         hash.Add(CurrentPlayer);
+        hash.Add(TurnOwner);
+        hash.Add(DiscardRemaining);
         hash.Add((int)Stage);
         hash.Add(TurnNumber);
         hash.Add(LongestRoadOwner);
@@ -689,6 +685,7 @@ public sealed class CatanState : ICoreState
         var next = Clone();
         next.Board.VertexOccupancy[vertexIndex] = new VertexOccupancy(BuildingType.Settlement, CurrentPlayer);
         next.Stage = TurnStage.BuildTrade;
+        next.UpdateLongestRoadOwner();
         next.RefreshVictory();
         return next;
     }
@@ -744,6 +741,7 @@ public sealed class CatanState : ICoreState
 
         var next = Clone();
         next.Board.VertexOccupancy[vertexIndex] = new VertexOccupancy(BuildingType.Settlement, CurrentPlayer);
+        next.UpdateLongestRoadOwner();
         next._vertexPlacementRound[vertexIndex] = (byte)(Stage == TurnStage.PlaceFirstSettlement ? 1 : 2);
         var placementRound = Stage == TurnStage.PlaceFirstSettlement ? 1 : 2;
         if (placementRound == Config.InitialPlacementRounds)
@@ -805,105 +803,9 @@ public sealed class CatanState : ICoreState
             }
         }
 
+        next.TurnOwner = next.CurrentPlayer;
         next.RefreshVictory();
         return next;
-    }
-
-    private CatanState ApplyRollDice()
-    {
-        if (Stage != TurnStage.PreRoll)
-        {
-            throw new InvalidOperationException("Dice can only be rolled during pre-roll stage.");
-        }
-
-        var roll = RollTwoDice();
-        return ApplyRollDiceOutcome(roll);
-    }
-
-    private CatanState ApplyChooseRobberTile(int tileIndex)
-    {
-        if (Stage != TurnStage.ChooseRobberLocation)
-        {
-            throw new InvalidOperationException("Robber placement is not currently allowed.");
-        }
-
-        if (!LegalRobberTiles().Contains(tileIndex))
-        {
-            throw new InvalidOperationException($"Tile {tileIndex} is not a legal robber destination.");
-        }
-
-        var victims = RobberVictims(tileIndex);
-        if (victims.Count == 0)
-        {
-            return ApplyChooseRobberTileNoSteal(tileIndex);
-        }
-
-        if (victims.Count > 1)
-        {
-            return ApplyChooseRobberTileAwaitVictim(tileIndex);
-        }
-
-        var victim = victims[0];
-        var victimCardCount = TotalResourceCards(victim);
-        if (victimCardCount <= 0)
-        {
-            return ApplyChooseRobberTileNoSteal(tileIndex);
-        }
-
-        int pick;
-        lock (RngLock)
-        {
-            pick = SharedRng.Next(victimCardCount);
-        }
-
-        var running = pick;
-        for (var i = 0; i < ResourceCount; i++)
-        {
-            running -= _resources[victim, i];
-            if (running < 0)
-            {
-                return ApplyChooseRobberTileSteal(tileIndex, victim, i);
-            }
-        }
-
-        return ApplyChooseRobberTileNoSteal(tileIndex);
-    }
-
-    private CatanState ApplyChooseRobberVictim(int victimPlayer)
-    {
-        if (Stage != TurnStage.ChooseRobberVictim)
-        {
-            throw new InvalidOperationException("Robber victim choice is not currently allowed.");
-        }
-
-        if (!LegalRobberVictims().Contains(victimPlayer))
-        {
-            throw new InvalidOperationException($"Player {victimPlayer} is not a legal robber victim.");
-        }
-
-        var victimCardCount = TotalResourceCards(victimPlayer);
-        if (victimCardCount <= 0)
-        {
-            return ApplyChooseRobberTileNoSteal(Board.RobberTile);
-        }
-
-        int pick;
-        lock (RngLock)
-        {
-            pick = SharedRng.Next(victimCardCount);
-        }
-
-        var running = pick;
-        for (var i = 0; i < ResourceCount; i++)
-        {
-            running -= _resources[victimPlayer, i];
-            if (running < 0)
-            {
-                return ApplyChooseRobberTileSteal(Board.RobberTile, victimPlayer, i);
-            }
-        }
-
-        return ApplyChooseRobberTileNoSteal(Board.RobberTile);
     }
 
     private CatanState ApplyPlaceCity(int vertexIndex)
@@ -985,6 +887,8 @@ public sealed class CatanState : ICoreState
         EnsureCollectableResource(receive);
         if (give == receive)
             throw new InvalidOperationException("Give and receive resources must differ.");
+        if (ResourceCountInBank(receive) == 0)
+            throw new InvalidOperationException("The bank has no cards of the requested resource.");
         var ratio = Board.TradeRatio(CurrentPlayer, give);
         if (_resources[CurrentPlayer, ResourceToIndex(give)] < ratio)
             throw new InvalidOperationException("Insufficient resources to perform trade.");
@@ -995,16 +899,6 @@ public sealed class CatanState : ICoreState
         next._pendingBankTradeGive = null;
         next.Stage = TurnStage.BuildTrade;
         return next;
-    }
-
-    private CatanState ApplyBuyDevCard()
-    {
-        if (Stage != TurnStage.BuildTrade)
-        {
-            throw new InvalidOperationException("Buying development cards is only allowed during build/trade stage.");
-        }
-
-        return ApplyBuyDevCardType(DrawRandomDevCard() ?? throw new InvalidOperationException("No development cards remaining in deck."));
     }
 
     private CatanState ApplyPlayKnight()
@@ -1134,6 +1028,9 @@ public sealed class CatanState : ICoreState
         }
         EnsureDevCardNotPlayed();
 
+        if (!BankResources().Any())
+            throw new InvalidOperationException("Year of Plenty requires a resource in the bank.");
+
         var next = Clone();
         next._devCards[CurrentPlayer, (int)DevCardType.YearOfPlenty]--;
         next._devCardPlayedThisTurn = true;
@@ -1147,9 +1044,11 @@ public sealed class CatanState : ICoreState
         EnsureCollectableResource(resource);
         if (Stage is not (TurnStage.ChooseYearOfPlentyFirst or TurnStage.ChooseYearOfPlentySecond))
             throw new InvalidOperationException("Year of Plenty resource choice is not expected.");
+        if (ResourceCountInBank(resource) == 0)
+            throw new InvalidOperationException("The bank has no cards of the requested resource.");
         var next = Clone();
         next._resources[CurrentPlayer, ResourceToIndex(resource)]++;
-        if (Stage == TurnStage.ChooseYearOfPlentyFirst)
+        if (Stage == TurnStage.ChooseYearOfPlentyFirst && next.BankResources().Any())
         {
             next._pendingYearOfPlentyFirst = resource;
             next.Stage = TurnStage.ChooseYearOfPlentySecond;
@@ -1172,6 +1071,7 @@ public sealed class CatanState : ICoreState
 
         var next = Clone();
         next.CurrentPlayer = (CurrentPlayer % PlayerCount) + 1;
+        next.TurnOwner = next.CurrentPlayer;
         if (next.CurrentPlayer == 1)
         {
             next.TurnNumber++;
@@ -1185,6 +1085,7 @@ public sealed class CatanState : ICoreState
         next._pendingBankTradeGive = null;
         next._pendingYearOfPlentyFirst = null;
         next._postDevCardStage = null;
+        next.RefreshVictory();
         return next;
     }
 
@@ -1304,10 +1205,12 @@ public sealed class CatanState : ICoreState
     private IReadOnlyList<ResourceType> LegalBankTradeGives()
     {
         var legal = new List<ResourceType>();
+        var available = BankResources().ToArray();
         foreach (var give in CollectableResources())
         {
             var ratio = Board.TradeRatio(CurrentPlayer, give);
-            if (_resources[CurrentPlayer, ResourceToIndex(give)] < ratio)
+            if (_resources[CurrentPlayer, ResourceToIndex(give)] < ratio
+                || !available.Any(receive => receive != give))
             {
                 continue;
             }
@@ -1361,7 +1264,7 @@ public sealed class CatanState : ICoreState
             legal.Add(new PlayMonopolyAction(this));
         }
 
-        if (GetPlayableDevCardCount(DevCardType.YearOfPlenty) > 0)
+        if (GetPlayableDevCardCount(DevCardType.YearOfPlenty) > 0 && BankResources().Any())
         {
             legal.Add(new PlayYearOfPlentyAction(this));
         }
@@ -1369,70 +1272,41 @@ public sealed class CatanState : ICoreState
         return legal;
     }
 
-    private void ProduceResources(int roll)
+    private IEnumerable<ResourceType> BankResources() =>
+        CollectableResources().Where(resource => ResourceCountInBank(resource) > 0);
+
+    private void BeginDiscardOrRobber(int first, int seatsToCheck)
     {
-        foreach (var tileIndex in Board.TilesForRoll(roll))
+        for (var offset = 0; offset < seatsToCheck; offset++)
         {
-            var resource = Board.TileResource(tileIndex);
-            if (resource == ResourceType.Desert)
-            {
-                continue;
-            }
-
-            var resourceIndex = ResourceToIndex(resource);
-            foreach (var vertexIndex in Board.Topology.TileVertices[tileIndex])
-            {
-                var occ = Board.VertexOccupancy[vertexIndex];
-                if (occ.IsEmpty)
-                {
-                    continue;
-                }
-
-                var amount = occ.Building == BuildingType.City ? 2 : 1;
-                _resources[occ.Player, resourceIndex] += amount;
-            }
-        }
-    }
-
-    private void ApplyDiscardOnSeven()
-    {
-        foreach (var player in Enumerable.Range(1, PlayerCount))
-        {
+            var player = (first - 1 + offset) % PlayerCount + 1;
             var total = TotalResourceCards(player);
             if (total <= Config.DiscardThreshold)
-            {
                 continue;
-            }
-
-            var toDiscard = total / 2;
-            for (var i = 0; i < toDiscard; i++)
-            {
-                var resourceIndex = PickDiscardResourceIndex(player);
-                if (resourceIndex < 0)
-                {
-                    break;
-                }
-
-                _resources[player, resourceIndex]--;
-            }
+            CurrentPlayer = player;
+            DiscardRemaining = total / 2;
+            Stage = TurnStage.ChooseDiscard;
+            return;
         }
+        CurrentPlayer = TurnOwner;
+        Stage = TurnStage.ChooseRobberLocation;
     }
 
-    private int PickDiscardResourceIndex(int player)
+    private CatanState ApplyDiscard(ResourceType resource)
     {
-        var bestIndex = -1;
-        var bestCount = -1;
-        for (var i = 0; i < ResourceCount; i++)
-        {
-            var count = _resources[player, i];
-            if (count > bestCount)
-            {
-                bestCount = count;
-                bestIndex = i;
-            }
-        }
+        if (Stage != TurnStage.ChooseDiscard || DiscardRemaining <= 0 || ResourceCountFor(CurrentPlayer, resource) == 0)
+            throw new InvalidOperationException("Discard choice is not legal.");
 
-        return bestCount > 0 ? bestIndex : -1;
+        var next = Clone();
+        next._resources[CurrentPlayer, ResourceToIndex(resource)]--;
+        next.DiscardRemaining--;
+        if (next.DiscardRemaining == 0)
+        {
+            var first = CurrentPlayer % PlayerCount + 1;
+            var remainingSeats = (TurnOwner - first + PlayerCount) % PlayerCount;
+            next.BeginDiscardOrRobber(first, remainingSeats);
+        }
+        return next;
     }
 
     private List<int> RobberVictims(int tileIndex)
@@ -1524,7 +1398,7 @@ public sealed class CatanState : ICoreState
         foreach (var tileIndex in Board.Topology.VertexTiles[settlementVertex])
         {
             var resource = Board.TileResource(tileIndex);
-            if (resource == ResourceType.Desert)
+            if (resource == ResourceType.Desert || ResourceCountInBank(resource) == 0)
             {
                 continue;
             }
@@ -1537,123 +1411,20 @@ public sealed class CatanState : ICoreState
     {
         var lengths = new int[PlayerCount + 1];
         for (var player = 1; player <= PlayerCount; player++)
-        {
-            lengths[player] = LongestRoadLength(player);
-        }
-
-        var maxLength = lengths.Max();
-        if (maxLength < Config.LongestRoadMinimum)
-        {
-            LongestRoadOwner = 0;
-            return;
-        }
-
-        var winners = Enumerable.Range(1, PlayerCount)
-            .Where(player => lengths[player] == maxLength)
-            .ToArray();
-
-        if (winners.Length == 1)
-        {
-            LongestRoadOwner = winners[0];
-            return;
-        }
-
-        if (LongestRoadOwner != 0 && winners.Contains(LongestRoadOwner))
-        {
-            return;
-        }
-
-        LongestRoadOwner = 0;
+            lengths[player] = AwardRules.LongestRoad(Board, player);
+        LongestRoadOwner = AwardRules.Owner(lengths, Config.LongestRoadMinimum, LongestRoadOwner);
     }
 
-    private int LongestRoadLength(int player)
-    {
-        var ownedEdges = new HashSet<int>();
-        for (var ei = 0; ei < Board.Topology.EdgeCount; ei++)
-        {
-            if (Board.EdgeOccupancy[ei].Player == player)
-            {
-                ownedEdges.Add(ei);
-            }
-        }
-
-        var best = 0;
-        foreach (var edge in ownedEdges)
-        {
-            var (a, b) = Board.Topology.Edges[edge];
-            var used = new HashSet<int> { edge };
-            best = Math.Max(best, 1 + DfsRoadLength(player, b, used));
-            best = Math.Max(best, 1 + DfsRoadLength(player, a, used));
-        }
-
-        return best;
-    }
-
-    private int DfsRoadLength(int player, int vertex, HashSet<int> usedEdges)
-    {
-        var occ = Board.VertexOccupancy[vertex];
-        if (!occ.IsEmpty && occ.Player != player)
-        {
-            return 0;
-        }
-
-        var best = 0;
-        foreach (var edge in Board.Topology.VertexEdges[vertex])
-        {
-            if (Board.EdgeOccupancy[edge].Player != player || usedEdges.Contains(edge))
-            {
-                continue;
-            }
-
-            usedEdges.Add(edge);
-            var endpoints = Board.Topology.Edges[edge];
-            var nextVertex = endpoints.VertexA == vertex ? endpoints.VertexB : endpoints.VertexA;
-            best = Math.Max(best, 1 + DfsRoadLength(player, nextVertex, usedEdges));
-            usedEdges.Remove(edge);
-        }
-
-        return best;
-    }
-
-    private void UpdateLargestArmyOwner()
-    {
-        var maxKnights = _knightsPlayed.Max();
-        if (maxKnights < Config.LargestArmyMinimum)
-        {
-            LargestArmyOwner = 0;
-            return;
-        }
-
-        var winners = Enumerable.Range(1, PlayerCount)
-            .Where(player => _knightsPlayed[player] == maxKnights)
-            .ToArray();
-
-        if (winners.Length == 1)
-        {
-            LargestArmyOwner = winners[0];
-            return;
-        }
-
-        if (LargestArmyOwner != 0 && winners.Contains(LargestArmyOwner))
-        {
-            return;
-        }
-
-        LargestArmyOwner = 0;
-    }
+    private void UpdateLargestArmyOwner() =>
+        LargestArmyOwner = AwardRules.Owner(_knightsPlayed, Config.LargestArmyMinimum, LargestArmyOwner);
 
     internal void RefreshVictory()
     {
-        for (var player = 1; player <= PlayerCount; player++)
-        {
-            if (VictoryPointsFor(player) >= Config.VictoryPointsToWin)
-            {
-                WinnerPlayer = player;
-                return;
-            }
-        }
-
-        WinnerPlayer = 0;
+        // Setup never ends the game. An off-turn award can qualify its holder,
+        // but that seat wins only when its own turn begins.
+        WinnerPlayer = TurnNumber > 0 && VictoryPointsFor(TurnOwner) >= Config.VictoryPointsToWin
+            ? TurnOwner
+            : 0;
     }
 
     private static IEnumerable<ResourceType> CollectableResources()
@@ -1665,58 +1436,17 @@ public sealed class CatanState : ICoreState
         yield return ResourceType.Ore;
     }
 
-    private static int RollTwoDice()
-    {
-        lock (RngLock)
-        {
-            return SharedRng.Next(1, 7) + SharedRng.Next(1, 7);
-        }
-    }
-
-    private DevCardType? DrawRandomDevCard()
-    {
-        var totalRemaining = 0;
-        for (var i = 0; i < DevCardCount; i++)
-        {
-            totalRemaining += _devDeckRemaining[i];
-        }
-
-        if (totalRemaining <= 0)
-        {
-            return null;
-        }
-
-        int pick;
-        lock (RngLock)
-        {
-            pick = SharedRng.Next(totalRemaining);
-        }
-
-        var cumulative = 0;
-        for (var i = 0; i < DevCardCount; i++)
-        {
-            cumulative += _devDeckRemaining[i];
-            if (pick < cumulative)
-            {
-                return (DevCardType)i;
-            }
-        }
-
-        return (DevCardType)(DevCardCount - 1);
-    }
-
     private CatanState ApplyRollDiceOutcome(int roll)
     {
         var next = Clone();
         next.LastDiceRoll = roll;
         if (roll == 7)
         {
-            next.ApplyDiscardOnSeven();
-            next.Stage = TurnStage.ChooseRobberLocation;
+            next.BeginDiscardOrRobber(TurnOwner, PlayerCount);
         }
         else
         {
-            next.ProduceResources(roll);
+            ResourceProduction.Distribute(next.Board, roll, next._resources, Config.ResourceCardsPerType);
             next.Stage = TurnStage.BuildTrade;
         }
 
@@ -1768,7 +1498,9 @@ public sealed class CatanState : ICoreState
             _pendingBankTradeGive,
             _pendingYearOfPlentyFirst,
             _devCardPlayedThisTurn,
-            (byte[])_vertexPlacementRound.Clone());
+            (byte[])_vertexPlacementRound.Clone(),
+            TurnOwner,
+            DiscardRemaining);
     }
 
     private int GetPlayableDevCardCount(DevCardType cardType)

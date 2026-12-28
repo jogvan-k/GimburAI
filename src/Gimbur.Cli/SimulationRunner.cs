@@ -1064,6 +1064,7 @@ internal class SimulationRunner
         ChooseMonopolyResourceAction monopoly => $"ChooseMonopolyResource:{monopoly.Resource}",
         PlayYearOfPlentyAction => "PlayYearOfPlenty",
         ChooseYearOfPlentyResourceAction plenty => $"ChooseYearOfPlentyResource:{plenty.Resource}",
+        DiscardResourceAction discard => $"DiscardResource:{discard.Resource}",
         EndTurnAction => "EndTurn",
         _ => action.GetType().Name,
     };

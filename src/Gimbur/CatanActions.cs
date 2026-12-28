@@ -26,6 +26,15 @@ public abstract class CatanAction : IComparable
 
     public abstract ICoreState DoCoreAction();
 
+    /// <summary>Apply a real move using the game's environment stream for chance events.</summary>
+    public virtual CatanState Sample(Random environment, out int? outcomeIndex)
+    {
+        outcomeIndex = null;
+        return (CatanState)DoCoreAction();
+    }
+
+    public CatanState Sample(Random environment) => Sample(environment, out _);
+
     public int CompareTo(object? obj)
     {
         if (obj is not CatanAction other)
@@ -80,6 +89,27 @@ public abstract class CatanStochasticAction : CatanAction, IStochasticCoreAction
     }
 
     public abstract Tuple<int, ICoreState>[] Outcomes();
+
+    public sealed override ICoreState DoCoreAction() => Sample(Random.Shared);
+
+    public sealed override CatanState Sample(Random environment, out int? outcomeIndex)
+    {
+        var outcomes = Outcomes();
+        if (outcomes.Length == 0)
+            throw new InvalidOperationException("Cannot sample a chance action with no outcomes.");
+
+        var roll = outcomes.Length == 1 ? 0 : environment.Next(outcomes.Sum(outcome => outcome.Item1));
+        for (var i = 0; i < outcomes.Length; i++)
+        {
+            roll -= outcomes[i].Item1;
+            if (roll < 0)
+            {
+                outcomeIndex = i;
+                return (CatanState)outcomes[i].Item2;
+            }
+        }
+        throw new InvalidOperationException("Chance outcome weights must be positive.");
+    }
 }
 
 public sealed class PlaceSettlementAction(CatanState origin, int vertexIndex) : CatanDeterministicAction(origin)
@@ -104,7 +134,6 @@ public sealed class RollDiceAction(CatanState origin) : CatanStochasticAction(or
 {
     public const byte Tag = 2;
     public override byte TypeTag => Tag;
-    public override ICoreState DoCoreAction() => OriginState.Apply(this);
     public override Tuple<int, ICoreState>[] Outcomes() =>
         [.. OriginState.RollDiceOutcomes().Select(x => Tuple.Create(x.Weight, (ICoreState)x.State))];
 }
@@ -115,7 +144,6 @@ public sealed class ChooseRobberTileAction(CatanState origin, int tileIndex) : C
     public int TileIndex { get; } = tileIndex;
     public override int Arg1 => TileIndex;
     public override byte TypeTag => Tag;
-    public override ICoreState DoCoreAction() => OriginState.Apply(this);
     public override Tuple<int, ICoreState>[] Outcomes() =>
         [.. OriginState.ChooseRobberTileOutcomes(TileIndex).Select(x => Tuple.Create(x.Weight, (ICoreState)x.State))];
 }
@@ -126,7 +154,6 @@ public sealed class ChooseRobberVictimAction(CatanState origin, int victimPlayer
     public int VictimPlayer { get; } = victimPlayer;
     public override int Arg1 => VictimPlayer;
     public override byte TypeTag => Tag;
-    public override ICoreState DoCoreAction() => OriginState.Apply(this);
     public override Tuple<int, ICoreState>[] Outcomes() =>
         [.. OriginState.ChooseRobberVictimOutcomes(VictimPlayer).Select(x => Tuple.Create(x.Weight, (ICoreState)x.State))];
 }
@@ -190,7 +217,6 @@ public sealed class BuyDevCardAction(CatanState origin) : CatanStochasticAction(
 {
     public const byte Tag = 6;
     public override byte TypeTag => Tag;
-    public override ICoreState DoCoreAction() => OriginState.Apply(this);
     public override Tuple<int, ICoreState>[] Outcomes() =>
         [.. OriginState.BuyDevCardOutcomes().Select(x => Tuple.Create(x.Weight, (ICoreState)x.State))];
 }
@@ -244,6 +270,15 @@ public sealed class ChooseYearOfPlentyResourceAction(CatanState origin, Resource
 public sealed class EndTurnAction(CatanState origin) : CatanDeterministicAction(origin)
 {
     public const byte Tag = 11;
+    public override byte TypeTag => Tag;
+    public override ICoreState DoCoreAction() => OriginState.Apply(this);
+}
+
+public sealed class DiscardResourceAction(CatanState origin, ResourceType resource) : CatanDeterministicAction(origin)
+{
+    public const byte Tag = 20;
+    public ResourceType Resource { get; } = resource;
+    public override int Arg1 => (int)Resource;
     public override byte TypeTag => Tag;
     public override ICoreState DoCoreAction() => OriginState.Apply(this);
 }

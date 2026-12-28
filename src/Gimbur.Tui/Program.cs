@@ -34,7 +34,7 @@ internal static class Program
     private const string FgCyan = "\u001b[36m";
     private const int MaxVisibleLogEntries = 6;
     private static int _lastFrameLineCount;
-    private static readonly Random UiRng = new();
+    private static readonly CatanGameRandom GameRandom = new(Random.Shared.Next());
     private static string _statusMessage = "";
     private static readonly List<LoggedAction> _actionLog = new();
     private static int[] _lastSeenLogIndexByPlayer = [];
@@ -95,8 +95,7 @@ internal static class Program
             }
         }
 
-        var rng = new Random();
-        var state = new CatanState(config, players, rng);
+        var state = new CatanState(config, players, GameRandom.Setup);
 
         RunGameLoop(state, controllers);
         _nnClient?.Dispose();
@@ -212,7 +211,7 @@ internal static class Program
 
     private static CatanState ExecuteGreedyStep(CatanState state, GreedyActionSelector greedy)
     {
-        var action = greedy.ChooseAction(state, UiRng);
+        var action = greedy.ChooseAction(state, GameRandom.Exploration);
         if (action is null)
         {
             return state;
@@ -268,7 +267,7 @@ internal static class Program
             0.3,
             0.0,
             null);
-        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(config);
+        var mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(config, GameRandom.Search);
 
         var mctsRoot = new Kjarni.MCTS.Types.MCTSState((ICoreState)current);
         mcts.RunSimulation(mctsRoot);
@@ -356,7 +355,7 @@ internal static class Program
                                     or TurnStage.PlaceSecondSettlement
                                     or TurnStage.PlaceSecondRoad)
             {
-                var action = greedy.ChooseAction(current, UiRng);
+                var action = greedy.ChooseAction(current, GameRandom.Exploration);
                 if (action is null) break;
                 current = ApplyActionAndLog(current, action, aiControlled: true);
             }
@@ -1028,7 +1027,6 @@ internal static class Program
             return state;
         }
 
-        var next = (CatanState)action.DoCoreAction();
         return ApplyActionAndLog(state, action);
     }
 
@@ -1066,6 +1064,7 @@ internal static class Program
             ChooseMonopolyResourceAction choice => $"Choose {choice.Resource}",
             PlayYearOfPlentyAction => "Play year of plenty",
             ChooseYearOfPlentyResourceAction choice => $"Choose {choice.Resource}",
+            DiscardResourceAction choice => $"Discard {choice.Resource}",
             EndTurnAction => "End turn",
             _ => action.GetType().Name,
         };
@@ -1346,6 +1345,7 @@ internal static class Program
             TurnStage.ChooseMonopolyResource => "Choose monopoly resource",
             TurnStage.ChooseYearOfPlentyFirst => "Choose first Year of Plenty resource",
             TurnStage.ChooseYearOfPlentySecond => "Choose second Year of Plenty resource",
+            TurnStage.ChooseDiscard => "Choose a resource to discard",
             _ => stage.ToString(),
         };
 
@@ -1403,10 +1403,13 @@ internal static class Program
     private static CatanState ApplyActionAndLog(CatanState state, CatanAction action, bool aiControlled = false)
     {
         var actor = state.CurrentPlayer;
-        var next = (CatanState)action.DoCoreAction();
-        var description = action is RollDiceAction
-            ? $"Roll dice ({next.LastDiceRoll})"
-            : DescribeAction(state, action);
+        var next = action.Sample(GameRandom.Environment);
+        var description = action switch
+        {
+            RollDiceAction => $"Roll dice ({next.LastDiceRoll})",
+            DiscardResourceAction => "Discard a resource",
+            _ => DescribeAction(state, action),
+        };
         var actorLabel = aiControlled ? $"P{actor}(AI)" : $"P{actor}";
         _statusMessage = $"{actorLabel}: {description}";
         _actionLog.Add(new LoggedAction(state.TurnNumber, actor, description));

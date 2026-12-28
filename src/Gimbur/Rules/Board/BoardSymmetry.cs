@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Gimbur.Rules;
@@ -78,6 +79,13 @@ public static class BoardSymmetry
 
     // ── Public API ──────────────────────────────────────────────────
 
+    private static readonly Lazy<ImmutableArray<SymmetryPermutation>> MiniPermutations =
+        new(() => GetC6Permutations(BoardTopology.Mini));
+    private static readonly Lazy<ImmutableArray<SymmetryPermutation>> StandardPermutations =
+        new(() => GetC3Permutations(BoardTopology.Standard));
+    private static readonly Lazy<ImmutableArray<SymmetryPermutation>> SmallPermutations =
+        new(() => GetC2Permutations(BoardTopology.Small));
+
     /// <summary>
     /// Returns the list of non-trivial symmetry permutations for the given topology.
     /// Returns empty for unsupported topologies.
@@ -85,15 +93,28 @@ public static class BoardSymmetry
     public static ImmutableArray<SymmetryPermutation> GetPermutations(BoardTopology topology)
     {
         if (topology == BoardTopology.Mini)
-            return GetC6Permutations(topology);
+            return MiniPermutations.Value;
 
         if (topology == BoardTopology.Standard)
-            return GetC3Permutations(topology);
+            return StandardPermutations.Value;
 
         if (topology == BoardTopology.Small)
-            return GetC2Permutations(topology);
+            return SmallPermutations.Value;
 
         return [];
+    }
+
+    /// <summary>Hash the initial tiles, numbers and ports, invariant under legal board rotations.</summary>
+    public static string SetupFamilyId(BoardTopology topology, string serializedBoard)
+    {
+        var canonical = serializedBoard;
+        foreach (var permutation in GetPermutations(topology))
+        {
+            var rotated = PermuteBoard(serializedBoard, permutation);
+            if (string.CompareOrdinal(rotated, canonical) < 0)
+                canonical = rotated;
+        }
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
     /// <summary>

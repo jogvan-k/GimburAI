@@ -56,4 +56,7 @@ public enum TurnStage : byte
 
     /// <summary>Choose the second Year of Plenty resource.</summary>
     ChooseYearOfPlentySecond = 16,
+
+    /// <summary>One seat chooses one of the cards it must discard after a seven.</summary>
+    ChooseDiscard = 17,
 }

@@ -61,6 +61,23 @@ STANDARD_STATE = (
     "|00000|0___0|E5222|_"
 )
 
+
+def test_discard_policy_and_saved_turn_owner_follow_actor_canonicalization() -> None:
+    tokenizer = StateTokenizer(MINI_2P)
+    sections = MINI_STATE.split("|")
+    sections[3] = "+d"
+    sections[11] = "3-0_0"
+    state = "|".join(sections)
+    canonical = tokenizer.canonicalize(state)
+
+    actor = 3 * MINI_2P.tile_count + MINI_2P.port_count + 1
+    resolution = MINI_2P.state_token_size - 11
+    assert canonical[actor:actor + 2] == "-d"
+    assert canonical[resolution:resolution + 5] == "3+0_0"
+    index = tokenizer.action_policy_index("DiscardResource:Ore", acting_player=2)
+    assert index == tokenizer.resource_policy_index(4)
+    assert tokenizer.validate_stage_policy_index("d", index) == index
+
 # fmt: off
 
 # Expected token IDs for each example, computed by mapping each character

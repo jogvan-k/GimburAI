@@ -28,6 +28,10 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+RULES_ID = "catan-finite-bank-discard-v1"
+STATE_SCHEMA = "catan-state-14-v1"
+POLICY_SCHEMA = "complete-policy-v1"
+
 
 class PolicyOffsets(NamedTuple):
     """Offsets into the fixed-width complete Catan policy vocabulary."""

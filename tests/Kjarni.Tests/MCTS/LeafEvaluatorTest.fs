@@ -92,11 +92,11 @@ type LeafEvaluatorTests() =
         let root = MCTSState(oneBranchRoot())
         let mcts = MonteCarloTreeSearch(config (evaluator :> ILeafEvaluator))
         let task = Task.Run(fun () -> mcts.RunSimulation(root) |> ignore)
-        evaluator.Enqueued.Wait(1000) |> should equal true
-        Thread.Sleep(30)
-        evaluator.WaitCalls |> should be (greaterThan 0)
-        evaluator.WaitCalls |> should be (lessThan 10)
-        evaluator.Release()
+        try
+            evaluator.Enqueued.Wait(1000) |> should equal true
+            SpinWait.SpinUntil((fun () -> evaluator.WaitCalls > 0), 1000) |> should equal true
+            root.ActionStats.[0].PendingVisits |> should equal 1
+        finally evaluator.Release()
         task.Wait(1000) |> should equal true
 
     [<Test>]

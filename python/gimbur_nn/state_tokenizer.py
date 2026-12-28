@@ -150,6 +150,7 @@ class StateTokenizer:
             "ChooseBankTradeReceive",
             "ChooseMonopolyResource",
             "ChooseYearOfPlentyResource",
+            "DiscardResource",
         }
         if name in resource_actions:
             resources = ["Wood", "Brick", "Sheep", "Wheat", "Ore"]
@@ -208,6 +209,7 @@ class StateTokenizer:
             "m": (o.resources, o.buy_trade),
             "j": (o.resources, o.buy_trade),
             "k": (o.resources, o.buy_trade),
+            "d": (o.resources, o.buy_trade),
         }
         if stage in ranges:
             start, end = ranges[stage]
@@ -295,8 +297,13 @@ class StateTokenizer:
 
     def canonicalize(self, state_str: str) -> str:
         """Compact a state and rotate its acting player into canonical slot one."""
+        return self.canonicalize_with_actor(state_str)[0]
+
+    def canonicalize_with_actor(self, state_str: str) -> tuple[str, int]:
+        """Return the actor-canonical state and its original 1-based acting seat."""
         compact = state_str.translate(_STRIP)
-        return self.rotate_player_state(compact, self.acting_player(compact))
+        actor = self.acting_player(compact)
+        return self.rotate_player_state(compact, actor), actor
 
     def rotate_player_state(
         self,
@@ -305,10 +312,8 @@ class StateTokenizer:
     ) -> str:
         """Rotate a compact state string so *target_player* becomes player 1.
 
-        The model always predicts **player 1's** win probability.  To
-        obtain the win probability for an arbitrary player, rotate the
-        serialized state so that the target player occupies the player-1
-        slot, then run inference as usual.
+        Inference uses the acting player as the anchor. The value output is a
+        vector in that rotated seat order, starting at the acting player.
 
         Rotation affects two kinds of data:
 
@@ -337,13 +342,12 @@ class StateTokenizer:
         if not 1 <= target_player <= n:
             msg = f"target_player must be 1..{n}, got {target_player}"
             raise ValueError(msg)
-        if target_player == 1:
-            return compact  # No rotation needed.
-
         expected_len = cfg.state_token_size
         if len(compact) != expected_len:
             msg = f"Expected {expected_len} chars, got {len(compact)}"
             raise ValueError(msg)
+        if target_player == 1:
+            return compact
 
         rotation = target_player - 1
         t = cfg.tile_count
@@ -425,6 +429,9 @@ class StateTokenizer:
 
         # New dev cards (5), staged resolution state (5), and remaining deck (5)
         # are relative/global rather than absolute player blocks.
+        if chars[pos_current_player + 1] == "d":
+            owner_pos = next_start + 6  # second token of staged resolution
+            chars[owner_pos] = _rotate_player_char(chars[owner_pos], rotation, n)
         winner_pos = next_start + 5 + 5 + 5
         chars[winner_pos] = _rotate_player_char(chars[winner_pos], rotation, n)
 

@@ -53,8 +53,9 @@ public sealed class GreedyActionSelector
         var bestScore = double.NegativeInfinity;
         foreach (var action in actions)
         {
-            var next = (CatanState)action.DoCoreAction();
-            var score = Evaluate(next, player) + ActionHeuristic(state, action, next, player);
+            var score = action is CatanStochasticAction chance
+                ? ExpectedScore(state, chance, player)
+                : ScoreSuccessor(state, action, (CatanState)action.DoCoreAction(), player);
             if (score > bestScore)
             {
                 bestScore = score;
@@ -69,6 +70,17 @@ public sealed class GreedyActionSelector
 
         return bestActions[rng.Next(bestActions.Count)];
     }
+
+    private static double ExpectedScore(CatanState state, CatanStochasticAction action, int player)
+    {
+        var outcomes = action.Outcomes();
+        var totalWeight = outcomes.Sum(outcome => outcome.Item1);
+        return outcomes.Sum(outcome => outcome.Item1 *
+            ScoreSuccessor(state, action, (CatanState)outcome.Item2, player)) / totalWeight;
+    }
+
+    private static double ScoreSuccessor(CatanState state, CatanAction action, CatanState next, int player) =>
+        Evaluate(next, player) + ActionHeuristic(state, action, next, player);
 
     private static double Evaluate(CatanState state, int player)
     {

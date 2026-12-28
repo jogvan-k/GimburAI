@@ -16,6 +16,14 @@ let oneHotOutcome (winner: Player, maxTrackedPlayers) =
     outcome.[int winner] <- 1.
     outcome
 
+let terminalOutcome (state: ICoreState) =
+    let values = state.TerminalUtilities()
+    if isNull values || values.Length <> state.NumberOfPlayers
+       || (values |> Array.exists (fun value -> not (Double.IsFinite value) || value < 0. || value > 1.))
+       || abs (Array.sum values - 1.) > 1e-6 then
+        invalidArg "state" "Terminal utilities must be a finite distribution in absolute seat order."
+    values
+
 let explorationRate (explorationConstant: float) (parentVisitCount: int) (actionVisitCount: int) (prior: float) =
     explorationConstant
     * prior
@@ -98,9 +106,9 @@ let actionEvaluator (explorationConstant: float) (state: MCTSState) (actionIndex
         | None -> 1. / float state.Actions.Length
     actionEvaluatorWithPrior explorationConstant prior state actionIndex l
 
-let rollStochasticAction(probWeights: int array) =
+let private sampleStochasticAction (rng: Random) (probWeights: int array) =
     let totalWeight = Array.sum probWeights
-    let roll = Random.Shared.Next totalWeight // [0, totalWeight)
+    let roll = rng.Next totalWeight // [0, totalWeight)
     let mutable cumulative = 0
     let mutable i = 0
     while cumulative + probWeights.[i] <= roll do
@@ -108,19 +116,24 @@ let rollStochasticAction(probWeights: int array) =
       i <- i + 1
     i
 
+let rollStochasticAction probWeights = sampleStochasticAction Random.Shared probWeights
 
 let rec private recSelectWithRootPriors
+    (rng: Random)
     (explorationConstant: float)
     (root: MCTSState)
     (rootPriors: float array option)
     (s: MCTSState, path: SelectionPath) =
     if Array.isEmpty s.Actions then
-        Exhausted(path, oneHotOutcome(s.State.PlayerTurn, s.State.NumberOfPlayers))
+        Exhausted(path, terminalOutcome s.State)
     else
+        let unresolved = s.Actions |> Array.exists (function Terminal _ -> false | _ -> true)
         let available =
             s.Actions
             |> Array.indexed
-            |> Array.filter (fun (i, _) -> s.ActionStats.[i].PendingVisits = 0)
+            |> Array.filter (fun (i, action) ->
+                s.ActionStats.[i].PendingVisits = 0 &&
+                (match action with Terminal _ -> not unresolved | _ -> true))
         if Array.isEmpty available then
             Blocked
         else
@@ -139,16 +152,16 @@ let rec private recSelectWithRootPriors
             | Unexplored _ -> Candidate(path, fst selectedAction)
             | DeterministicAction ds ->
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
-                recSelectWithRootPriors explorationConstant root rootPriors
+                recSelectWithRootPriors rng explorationConstant root rootPriors
                     (ds, { States = ds :: path.States; Edges = edge :: path.Edges })
             | StochasticAction so ->
-                let i = rollStochasticAction (Array.map (fun o -> o.ProbabilityWeight) so)
+                let i = sampleStochasticAction rng (Array.map (fun o -> o.ProbabilityWeight) so)
                 let state = so.[i].State
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
                 let nextPath = { States = state :: path.States; Edges = edge :: path.Edges }
                 if state.Rollouts = 0 // Unexplored outcome, return state
                 then StochasticCandidate(nextPath, i)
-                else recSelectWithRootPriors explorationConstant root rootPriors (state, nextPath)
+                else recSelectWithRootPriors rng explorationConstant root rootPriors (state, nextPath)
             | Terminal outcome ->
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
                 Exhausted({ path with Edges = edge :: path.Edges }, outcome)
@@ -156,30 +169,30 @@ let rec private recSelectWithRootPriors
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
                 Horizon({ path with Edges = edge :: path.Edges }, hs)
 
-let select (explorationConstant: float) (root: MCTSState) =
-    recSelectWithRootPriors explorationConstant root None (root, { States = [root]; Edges = [] })
-
-let private selectWithRootPriors (explorationConstant: float) root rootPriors =
-    recSelectWithRootPriors explorationConstant root rootPriors
+let private selectWithRootPriors rng (explorationConstant: float) root rootPriors =
+    recSelectWithRootPriors rng explorationConstant root rootPriors
         (root, { States = [root]; Edges = [] })
 
-let expand (leafBoundary: (ICoreState -> bool) option) (s: MCTSState, i) =
-      match s.Actions.[i] with
-      | Unexplored a ->
-          match a with
-          | Deterministic da ->
-              let expandedState = MCTSState(da.State())
-              s.Actions.[i] <-
-                  match leafBoundary with
-                  | Some predicate when predicate expandedState.State -> HorizonAction expandedState
-                  | _ -> DeterministicAction expandedState
-              expandedState
-          | Stochastic sa ->
-              let stochasticActions = sa.Outcomes() |> Array.map (fun i -> { ProbabilityWeight = fst i; State = MCTSState(snd i)})
-              s.Actions.[i] <- StochasticAction(stochasticActions)
-              stochasticActions.[rollStochasticAction (Array.map (fun i -> i.ProbabilityWeight) stochasticActions)].State
-      | _ -> raise (Exception "Target action is already expanded")
+let select explorationConstant root = selectWithRootPriors Random.Shared explorationConstant root None
 
+let private expandWithRandom rng (leafBoundary: (ICoreState -> bool) option) (s: MCTSState, i) =
+    match s.Actions.[i] with
+    | Unexplored (Deterministic action) ->
+        let expandedState = MCTSState(action.State())
+        s.Actions.[i] <-
+            match leafBoundary with
+            | Some predicate when predicate expandedState.State -> HorizonAction expandedState
+            | _ -> DeterministicAction expandedState
+        expandedState
+    | Unexplored (Stochastic action) ->
+        let outcomes = action.Outcomes() |> Array.map (fun (weight, state) ->
+            { ProbabilityWeight = weight; State = MCTSState(state) })
+        s.Actions.[i] <- StochasticAction outcomes
+        let index = sampleStochasticAction rng (Array.map (fun outcome -> outcome.ProbabilityWeight) outcomes)
+        outcomes.[index].State
+    | _ -> raise (Exception "Target action is already expanded")
+
+let expand leafBoundary candidate = expandWithRandom Random.Shared leafBoundary candidate
 
 let defaultMaxRolloutDepth = 500
 
@@ -214,28 +227,31 @@ let scoreBasedOutcome (state: ICoreState) =
 
         outcome
 
-let rec simulationDistribution (maxRolloutDepth: int) (state: ICoreState) (depth: int) =
+let rec private simulateDistribution (rng: Random) (maxRolloutDepth: int) (state: ICoreState) (depth: int) =
     let actions = state.Actions()
     if Array.isEmpty actions then
-        oneHotOutcome(state.PlayerTurn, state.NumberOfPlayers)
+        terminalOutcome state
     elif depth >= maxRolloutDepth then
         scoreBasedOutcome state
     else
         // TODO: implement policy based rollout
         // Random rollout
-        let roll = Random.Shared.Next actions.Length
+        let roll = rng.Next actions.Length
         let nextMove = actions.[roll]
         match nextMove with
         | Stochastic stochasticAction->
             let outcomes = stochasticAction.Outcomes()
             if Array.isEmpty outcomes then
-                oneHotOutcome(state.PlayerTurn, state.NumberOfPlayers)
+                invalidOp "A stochastic action must declare an outcome."
             else
-                let i = rollStochasticAction (Array.map fst outcomes)
+                let i = sampleStochasticAction rng (Array.map fst outcomes)
                 let sampled = snd outcomes.[i]
-                simulationDistribution maxRolloutDepth sampled (depth + 1)
+                simulateDistribution rng maxRolloutDepth sampled (depth + 1)
         | Deterministic deterministicAction ->
-            simulationDistribution maxRolloutDepth (deterministicAction.State()) (depth + 1)
+            simulateDistribution rng maxRolloutDepth (deterministicAction.State()) (depth + 1)
+
+let simulationDistribution maxRolloutDepth state depth =
+    simulateDistribution Random.Shared maxRolloutDepth state depth
 
 let simulate (maxRolloutDepth: int) (s: MCTSState) = simulationDistribution maxRolloutDepth s.State 0
 
@@ -346,8 +362,7 @@ let tryResolveStochasticAction (outcomes: StochasticOutcome[]) =
         outcomes
         |> Array.choose (fun o ->
             if Array.isEmpty o.State.Actions then
-                // Terminal game state (no actions) — one-hot for current player
-                Some (o.ProbabilityWeight, oneHotOutcome (o.State.State.PlayerTurn, o.State.State.NumberOfPlayers))
+                Some (o.ProbabilityWeight, terminalOutcome o.State.State)
             else
                 match tryResolveState o.State with
                 | Some outcome -> Some (o.ProbabilityWeight, outcome)
@@ -555,7 +570,7 @@ let propagateTerminals (visitedStates: MCTSState list) =
             let childResolved =
                 if Array.isEmpty child.Actions then
                     // Terminal game state
-                    Some (oneHotOutcome (child.State.PlayerTurn, child.State.NumberOfPlayers))
+                    Some (terminalOutcome child.State)
                 else
                     tryResolveState child
 
@@ -590,7 +605,8 @@ let propagateTerminals (visitedStates: MCTSState list) =
 
     propagate visitedStates
 
-let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil: Int64 option, maxRolloutDepth: int, explorationConstant: float, actionRolloutLimit: int, priorClient: IPriorClient option, leafEvaluator: ILeafEvaluator option, leafBoundary: (ICoreState -> bool) option, maxTreeDepth: int, maxPendingEvaluations: int, leafEvaluationTimeoutMs: int, drainTimeoutMs: int, rootDirichletAlpha: float, rootDirichletEpsilon: float, explorationRandom: Random option) =
+let internal searchWithRandom rng (cancellation: CancellationToken) (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil: Int64 option, maxRolloutDepth: int, explorationConstant: float, actionRolloutLimit: int, priorClient: IPriorClient option, leafEvaluator: ILeafEvaluator option, leafBoundary: (ICoreState -> bool) option, maxTreeDepth: int, maxPendingEvaluations: int, leafEvaluationTimeoutMs: int, drainTimeoutMs: int, rootDirichletAlpha: float, rootDirichletEpsilon: float, explorationRandom: Random option) =
+    let simulate depth (node: MCTSState) = simulateDistribution rng depth node.State 0
     // Normalise the option to guard against C# passing Some(null).
     let priorClient =
         match priorClient with
@@ -745,6 +761,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                 true
             else
                 reservePath path -1
+                leafStats.fallback <- leafStats.fallback + 1
                 false
         | None -> false
 
@@ -904,11 +921,13 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
     // subsequent UCB comparison.  Without this wait the search typically
     // finishes all rollouts before the HTTP round-trip completes.
     let rootPriorWaitTimeoutMs = 250L
-    requestPrior root 0 |> ignore
+    if not cancellation.IsCancellationRequested then
+        requestPrior root 0 |> ignore
     if priorClient.IsSome && root.Priors.IsNone then
         let waitStartTicks = timer.ElapsedTicks
         let waitStart = timer.ElapsedMilliseconds
         while root.Priors.IsNone
+              && not cancellation.IsCancellationRequested
               && (timer.ElapsedMilliseconds - waitStart) < rootPriorWaitTimeoutMs do
             collectPriors ()
             Thread.Sleep(1)
@@ -918,6 +937,10 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
         | Some deadline ->
             effectiveEvaluateUntil <- Some (deadline + timer.ElapsedTicks - waitStartTicks)
         | None -> ()
+
+    // Keep the fused path for priors that supply a value. Policy-only priors
+    // steer selection while the dedicated evaluator supplies successor values.
+    let usePriorValues = priorClient.IsSome && (leafEvaluator.IsNone || root.ValueEstimates.IsSome)
 
     let rootSelectionPriors =
         if rootDirichletEpsilon > 0. && root.Actions.Length > 1 then
@@ -932,6 +955,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
         else None
 
     while root.Rollouts < maxSimulationCount
+          && not cancellation.IsCancellationRequested
           && beforeDeadline ()
           && maxActionRollouts root < actionRolloutLimit
           && not (isResolved root) do
@@ -939,7 +963,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
             let pendingCount = pendingEvaluations.Count + pendingPriorEvaluations.Count
             if pendingCount >= max 1 maxPendingEvaluations
                || pendingCount >= maxSimulationCount - root.Rollouts then Blocked
-            else selectWithRootPriors explorationConstant root rootSelectionPriors
+            else selectWithRootPriors rng explorationConstant root rootSelectionPriors
         match selection with
         | Blocked ->
             collectPriors ()
@@ -974,9 +998,8 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                 | Deterministic action ->
                     let state = MCTSState(action.State())
                     if Array.isEmpty state.Actions then
-                        backPropagatePath evaluationPath
-                            (oneHotOutcome(state.State.PlayerTurn, state.State.NumberOfPlayers))
-                    elif priorClient.IsSome then
+                        backPropagatePath evaluationPath (terminalOutcome state.State)
+                    elif usePriorValues then
                         if not (enqueuePriorEvaluation evaluationPath [| state |] [| 1 |] Array.empty depth) then
                             backPropagatePath evaluationPath (simulate 0 state)
                     elif not (enqueueLeaf evaluationPath [| state |] [| 1 |] Array.empty depth) then
@@ -993,9 +1016,9 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                         |> Array.mapi (fun index state -> index, state)
                         |> Array.choose (fun (index, state) ->
                             if Array.isEmpty state.Actions then
-                                Some(fst outcomes.[index], oneHotOutcome(state.State.PlayerTurn, state.State.NumberOfPlayers))
+                                Some(fst outcomes.[index], terminalOutcome state.State)
                             else None)
-                    if nonterminal.Length > 0 && priorClient.IsSome then
+                    if nonterminal.Length > 0 && usePriorValues then
                         let nonterminalStates = nonterminal |> Array.map snd
                         if not (enqueuePriorEvaluation
                                     evaluationPath
@@ -1019,13 +1042,13 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                             |> Array.mapi (fun index state ->
                                 fst outcomes.[index],
                                 if Array.isEmpty state.Actions then
-                                    oneHotOutcome(state.State.PlayerTurn, state.State.NumberOfPlayers)
+                                    terminalOutcome state.State
                                 else simulate 0 state)
                             |> weightedOutcome
                         backPropagatePath evaluationPath weighted
                 collectPriors ()
             else
-                let expandedState = expand leafBoundary (mostRecentState, i)
+                let expandedState = expandWithRandom rng leafBoundary (mostRecentState, i)
                 let expandedPath =
                     { States = expandedState :: path.States
                       Edges = selectedEdge :: path.Edges }
@@ -1034,7 +1057,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                 | HorizonAction _ ->
                     priorStats.horizonSkips <- priorStats.horizonSkips + 1
                     let evaluationPath = { path with Edges = selectedEdge :: path.Edges }
-                    if priorClient.IsSome then
+                    if usePriorValues then
                         if not (enqueuePriorEvaluation evaluationPath [| expandedState |] [| 1 |] Array.empty depth) then
                             backPropagatePath evaluationPath (simulate maxRolloutDepth expandedState)
                     elif not (enqueueLeaf evaluationPath [| expandedState |] [| 1 |] Array.empty depth) then
@@ -1053,9 +1076,9 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                             if Array.isEmpty outcome.State.Actions then
                                 Some (
                                     outcome.ProbabilityWeight,
-                                    oneHotOutcome (outcome.State.State.PlayerTurn, outcome.State.State.NumberOfPlayers))
+                                    terminalOutcome outcome.State.State)
                             else None)
-                    if nonterminal.Length > 0 && priorClient.IsSome then
+                    if nonterminal.Length > 0 && usePriorValues then
                         let outcomeStates = nonterminal |> Array.map (fun outcome -> outcome.State)
                         if not (enqueuePriorEvaluation
                                     evaluationPath outcomeStates
@@ -1080,7 +1103,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                         let evaluateOutcome (outcomeState: MCTSState) =
                             let outcome =
                                 if Array.isEmpty outcomeState.Actions then
-                                    oneHotOutcome (outcomeState.State.PlayerTurn, outcomeState.State.NumberOfPlayers)
+                                    terminalOutcome outcomeState.State
                                 else
                                     simulate maxRolloutDepth outcomeState
                             backPropagate [ outcomeState ] outcome
@@ -1092,7 +1115,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                     collectPriors ()
                 // Check if the expanded state is a terminal game state (no actions).
                 | _ when Array.isEmpty expandedState.Actions ->
-                    let outcome = oneHotOutcome (expandedState.State.PlayerTurn, expandedState.State.NumberOfPlayers)
+                    let outcome = terminalOutcome expandedState.State
                     backPropagatePath expandedPath outcome
                     match mostRecentState.Actions.[i] with
                     | DeterministicAction _ ->
@@ -1102,7 +1125,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
                     collectPriors ()
                 | _ ->
                     let evaluationPath = { path with Edges = selectedEdge :: path.Edges }
-                    if priorClient.IsSome then
+                    if usePriorValues then
                         if not (enqueuePriorEvaluation
                                     evaluationPath [| expandedState |] [| 1 |] Array.empty depth) then
                             let outcome = simulate maxRolloutDepth expandedState
@@ -1118,12 +1141,12 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
             resubmitPriors path.States
             let expandedState = path.States.[0]
             if Array.isEmpty expandedState.Actions then
-                let outcome = oneHotOutcome (expandedState.State.PlayerTurn, expandedState.State.NumberOfPlayers)
+                let outcome = terminalOutcome expandedState.State
                 backPropagatePath path outcome
                 propagateTerminals path.States
             else
                 let evaluationPath = { path with States = List.tail path.States }
-                if priorClient.IsSome then
+                if usePriorValues then
                     if not (enqueuePriorEvaluation
                                 evaluationPath [| expandedState |] [| 1 |] Array.empty path.States.Length) then
                         let outcome = simulate maxRolloutDepth expandedState
@@ -1137,7 +1160,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
         | Horizon (path, horizonState) ->
             resubmitPriors path.States
             priorStats.horizonSkips <- priorStats.horizonSkips + 1
-            if priorClient.IsSome then
+            if usePriorValues then
                 if not (enqueuePriorEvaluation path [| horizonState |] [| 1 |] Array.empty path.States.Length) then
                     let outcome = simulate maxRolloutDepth horizonState
                     backPropagatePath { path with States = horizonState :: path.States } outcome
@@ -1164,6 +1187,7 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
 
     let drainDeadline = timer.ElapsedMilliseconds + int64 (max 0 drainTimeoutMs)
     while pendingEvaluations.Count + pendingPriorEvaluations.Count > 0
+          && not cancellation.IsCancellationRequested
           && timer.ElapsedMilliseconds < drainDeadline do
         collectPriors ()
         collectPendingPriors false
@@ -1201,3 +1225,5 @@ let search (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil
     | _ -> ()
 
     (extractBestPath root |> List.toArray, priorStats, leafStats)
+
+let search args = searchWithRandom Random.Shared CancellationToken.None args

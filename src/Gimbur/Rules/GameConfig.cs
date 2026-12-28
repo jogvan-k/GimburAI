@@ -9,6 +9,7 @@ namespace Gimbur.Rules;
 /// </summary>
 public sealed class GameConfig
 {
+    public const string RulesId = "catan-finite-bank-discard-v1";
     // ── Map ─────────────────────────────────────────────────────────
 
     /// <summary>Map configuration (tile/number/port distributions and topology).</summary>

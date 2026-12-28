@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Kjarni;
 
 namespace Gimbur;
@@ -33,8 +36,11 @@ public sealed class GreedyPriorClient : IPriorClient
 
         var actions = state.Actions();
         var policySerializer = new CatanPolicySerializer(state.Board.Topology, state.PlayerCount);
-        var greedyAction = new GreedyActionSelector().ChooseAction(
-            state, new Random(HashCode.Combine(state.GetHashCode(), nodeId)));
+        // Tie breaking is a function of the position, so parallel tree allocation
+        // and process-randomized hash codes cannot change the bootstrap teacher.
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(state.SerializeCompact()));
+        var seed = BinaryPrimitives.ReadInt32LittleEndian(digest);
+        var greedyAction = new GreedyActionSelector().ChooseAction(state, new Random(seed));
         if (greedyAction is null)
             return 0;
 

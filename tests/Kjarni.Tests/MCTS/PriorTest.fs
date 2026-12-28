@@ -28,6 +28,7 @@ type simple_det_action(target: ICoreState) =
 /// A state whose Actions() array contains both deterministic and stochastic entries.
 type mixed_state(playerTurn, hash, deterministicChildren: ICoreState list, stochasticOutcomes: (int * ICoreState) list) =
     interface ICoreState with
+        member _.TerminalUtilities() = oneHotOutcome(playerTurn, 2)
         member _.PlayerTurn = playerTurn
         member _.NumberOfPlayers = 2
         member _.TurnNumber = 0
@@ -740,6 +741,24 @@ type PriorSearchIntegrationTests() =
             expanded.Priors.IsSome |> should equal true
             expanded.ValueEstimates |> should equal (Some [| 0.7; 0.3 |])
         | _ -> Assert.Fail "Expected deterministic child expansion"
+
+    [<Test>]
+    member _.PolicyOnlyPriorUsesConfiguredLeafEvaluator() =
+        let child = node_builder(p2, 1, 0, 10, node_builder(p1, 2, 0, 20))
+        let root = MCTSState(node_builder(p1, 0, 0, 0, child).build())
+        let client = CombinedRespondPriorClient(Array.empty)
+        let leaf = RejectingLeafEvaluator()
+        let mcts =
+            MonteCarloTreeSearch(
+                { MCTSConfig.Default with
+                    MaxSimulations = 1
+                    PriorClient = Some (client :> IPriorClient)
+                    LeafEvaluator = Some (leaf :> ILeafEvaluator) })
+        mcts.RunSimulation(root) |> ignore
+
+        root.Priors.IsSome |> should equal true
+        leaf.Enqueues |> should equal 1
+        mcts.LatestLogInfo().leafEvaluationFallbacks |> should equal 1
 
     [<Test>]
     member _.CombinedPriorSearchQueuesSeveralPendingNodesBeforeWaiting() =

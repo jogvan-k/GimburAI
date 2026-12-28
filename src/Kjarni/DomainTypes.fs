@@ -14,6 +14,9 @@ type ICoreState =
     abstract NumberOfPlayers : int
     abstract TurnNumber : int
     abstract Actions : unit -> CoreAction []
+    /// Utilities of a terminal position, indexed by absolute seat. Called when Actions() is empty.
+    /// Values are finite, in [0, 1], and sum to one (a symmetric draw splits the utility).
+    abstract TerminalUtilities : unit -> float []
     /// Returns per-player scores (indexed by Player enum value, size == NumberOfPlayers)
     /// Used by the MCTS rollout to evaluate positions when max depth is reached.
     abstract Scores : unit -> float []
