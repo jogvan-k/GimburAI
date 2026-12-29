@@ -536,9 +536,22 @@ internal static class RootCommandFactory
             Description = "Neural MCTS guidance: combined, prior-only, or value-only",
         };
 
+        var maxTurnsOption = new Option<int>("--max-turns")
+        {
+            Description = "Gameplay turn limit per benchmark game",
+            DefaultValueFactory = _ => BenchmarkOptions.DefaultMaxTurns,
+        };
+        var maxActionsOption = new Option<int>("--max-actions")
+        {
+            Description = "Gameplay action limit per benchmark game",
+            DefaultValueFactory = _ => BenchmarkOptions.DefaultMaxActions,
+        };
+
         var command = new Command("benchmark", "Run AI-vs-AI games and compute win rates.")
         {
             noOfGamesOption,
+            maxTurnsOption,
+            maxActionsOption,
             benchmarkParallelismOption,
             progressIntervalOption,
             playersOption,
@@ -650,9 +663,26 @@ internal static class RootCommandFactory
                 return 2;
             }
 
+            var maxTurns = parseResult.GetValue(maxTurnsOption);
+            var maxActions = parseResult.GetValue(maxActionsOption);
+            if (cfg.ValueKind == JsonValueKind.Object)
+            {
+                if (!WasProvided(parseResult, "--max-turns"))
+                    maxTurns = ConfigLoader.GetInt(cfg, "maxTurns") ?? maxTurns;
+                if (!WasProvided(parseResult, "--max-actions"))
+                    maxActions = ConfigLoader.GetInt(cfg, "maxActions") ?? maxActions;
+            }
+            if (maxTurns <= 0 || maxActions <= 0)
+            {
+                Console.Error.WriteLine("Benchmark gameplay limits must be positive.");
+                return 2;
+            }
+
             var options = new BenchmarkOptions
             {
                 NumberOfGames = noOfGames,
+                MaxTurns = maxTurns,
+                MaxActions = maxActions,
                 Seed = seed,
                 Allocation = GameAllocation.Load(cfg),
                 MapConfig = mapConfig,

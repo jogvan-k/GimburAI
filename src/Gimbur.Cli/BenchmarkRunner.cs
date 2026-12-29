@@ -74,6 +74,10 @@ internal record BenchmarkOptions
     /// Maximum rollout depth for MCTS simulations. Defaults to 500.
     /// </summary>
     public int MaxRolloutDepth { get; init; } = 500;
+    public const int DefaultMaxTurns = 500;
+    public const int DefaultMaxActions = 10_000;
+    public int MaxTurns { get; init; } = DefaultMaxTurns;
+    public int MaxActions { get; init; } = DefaultMaxActions;
 
     /// <summary>
     /// Base URL for the neural network inference server.
@@ -476,6 +480,8 @@ internal record BenchmarkProgress
     public required string[] NnUrls { get; init; }
     public required int SearchTimeMs { get; init; }
     public required int MaxRolloutDepth { get; init; }
+    public int MaxTurns { get; init; } = BenchmarkOptions.DefaultMaxTurns;
+    public int MaxActions { get; init; } = BenchmarkOptions.DefaultMaxActions;
     public required List<BenchmarkGameResult> Games { get; init; }
     public required int FailedAttempts { get; init; }
     public required double ElapsedSeconds { get; init; }
@@ -618,7 +624,7 @@ internal class BenchmarkRunner
                 _options.EvidenceId,
                 _options.ModelDigests,
                 _options.Guidance,
-            })
+            }, _options.MaxTurns, _options.MaxActions)
             : null;
         var completedAttempts = new HashSet<int>();
         if (attemptStore is not null)
@@ -862,7 +868,9 @@ internal class BenchmarkRunner
         progress.PlayerLabels.SequenceEqual(playerLabels) &&
         progress.NnUrls.SequenceEqual(nnUrls) &&
         progress.SearchTimeMs == _options.SearchTimeMs &&
-        progress.MaxRolloutDepth == _options.MaxRolloutDepth;
+        progress.MaxRolloutDepth == _options.MaxRolloutDepth &&
+        progress.MaxTurns == _options.MaxTurns &&
+        progress.MaxActions == _options.MaxActions;
 
     private static BenchmarkProgress LoadProgress(FileInfo path)
     {
@@ -889,6 +897,8 @@ internal class BenchmarkRunner
             NnUrls = nnUrls,
             SearchTimeMs = _options.SearchTimeMs,
             MaxRolloutDepth = _options.MaxRolloutDepth,
+            MaxTurns = _options.MaxTurns,
+            MaxActions = _options.MaxActions,
             Games = games.OrderBy(game => game.GameNumber).ToList(),
             FailedAttempts = failedAttempts,
             ElapsedSeconds = elapsed.TotalSeconds,
@@ -1056,8 +1066,8 @@ internal class BenchmarkRunner
             players[i + 1] = CreatePlayer(seatAssignment[i], seatNnUrls[i], modelIds[i], rng.Search, playerCount);
         }
 
-        const int maxTotalActions = 10_000;
         var totalActions = 0;
+        var reachedLimit = false;
 
         while (state.WinnerPlayer == 0)
         {
@@ -1071,7 +1081,8 @@ internal class BenchmarkRunner
             state = next;
 
             totalActions++;
-            if (totalActions >= maxTotalActions || state.TurnNumber > 500)
+            reachedLimit = totalActions >= _options.MaxActions || state.TurnNumber > _options.MaxTurns;
+            if (reachedLimit)
             {
                 break;
             }
@@ -1140,7 +1151,7 @@ internal class BenchmarkRunner
             .Any(player => player.EvaluationFailures > 0))
             throw new InvalidOperationException("Scheduled game used fallback evaluation or had unprocessed inference.");
 
-        var outcome = GameOutcome.AfterPlay(state, totalActions >= maxTotalActions || state.TurnNumber > 500);
+        var outcome = GameOutcome.AfterPlay(state, reachedLimit);
         var searchVisits = players.OfType<IBenchmarkSearchStats>().Sum(player => player.SearchVisits);
         return (outcome, setupFamily, state.WinnerPlayer, state.TurnNumber, nnRequests, nnStatesEvaluated,
             priorNodesRequested, priorActionsApplied, priorActionsRequested,

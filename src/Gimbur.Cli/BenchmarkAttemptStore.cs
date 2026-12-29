@@ -11,14 +11,19 @@ internal sealed class BenchmarkAttemptStore : IDisposable
     private readonly string _directory;
     private readonly FileStream _outputLock;
 
-    public BenchmarkAttemptStore(string directory, object configuration)
+    public BenchmarkAttemptStore(string directory, object configuration, int maxTurns, int maxActions)
     {
         _directory = directory;
         _outputLock = GameAllocation.LockOutput(directory);
         try
         {
             var path = Path.Combine(directory, ".config.json");
-            var json = JsonSerializer.Serialize(configuration, JsonOptions);
+            var settings = JsonSerializer.SerializeToNode(configuration, JsonOptions)!.AsObject();
+            if (maxTurns != BenchmarkOptions.DefaultMaxTurns)
+                settings["maxTurns"] = maxTurns;
+            if (maxActions != BenchmarkOptions.DefaultMaxActions)
+                settings["maxActions"] = maxActions;
+            var json = settings.ToJsonString(JsonOptions);
             if (!File.Exists(path))
                 GameAllocation.WriteAtomic(path, json);
             else if (File.ReadAllText(path) != json)
