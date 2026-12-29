@@ -194,3 +194,33 @@ concurrency levels above the host's available CPUs. For neural work, provide
 profiles record accepted games/hour, actual visits, bytes/game, sampled memory
 peaks and before/after inference diagnostics. Pass `--training-stats` to add the
 latest sample throughput from an epoch's `stats.jsonl`.
+
+### Mini capacity calibration (2026-12-30)
+
+CPU-only measurements used the frozen Mini Gen1 checkpoint, a 64-visit cap, and
+500 ms per decision. Each row targeted 100 games. These runs size workloads;
+they do not supply training or promotion evidence for Phase 1.
+
+| Workload | Workers | Accepted / rejected | Games/hour | Total search visits | Leaf p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Arena | 1 | 100 / 0 | 130 | 278,372 | 97 ms |
+| Arena | 4 | 100 / 0 | 299 | 108,401 | 78 ms |
+| Arena | 8 | 100 / 0 | 628 | 47,524 | 257 ms |
+| Self-play | 1 | 100 / 0 | 9.5 | 1,186,262 | 84 ms |
+| Self-play | 4 | 100 / 1 | 24.5 | 525,413 | 99 ms |
+| Self-play | 8 | 0 / 6 | — | — | — |
+
+The eight-worker self-play run stopped at the consecutive-discard guardrail:
+734 leaf timeouts and 33 fallbacks across six rejected attempts. At four
+workers, mean self-play visits per recorded decision fell from 16.6 to 5.4 and
+gameplay timeouts rose from 5 to 14 among the 100 accepted exports. The higher
+throughput settings therefore cannot be treated as equal-search comparisons.
+The serial setting was the only self-play profile with no inference rejection.
+
+Serial self-play extrapolates to roughly 52.5 CPU-host hours and 1.62 GB of JSON
+per 500 neural games; four workers extrapolate to 20.4 hours and 2.17 GB at
+the lower achieved search budget. Peak sampled host RAM for those runs was
+3.1–3.2 GiB; per-process RSS was unavailable. Raw profiles and guardrail records
+are under `retry-serial-pending1/phase1-profile/` in the local pilot run root.
+D1 remains open: the failed eight-worker run, equal-search calibration and
+training-memory sizing have not been qualified.
