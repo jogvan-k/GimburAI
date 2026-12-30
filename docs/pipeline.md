@@ -243,5 +243,14 @@ from a game that reached the turn cap, so this first comparison also measures
 the effect of different training rows. Both runs' stage-level policy loss,
 masked legal top-1, and pre-mask legal mass are in their `checkpoints/stats.jsonl`
 files under `value-target-calibration-frozen-validation/` in the local pilot
-run. A wins-only control removes that game from both arms. These calibrations
-do not establish strength or satisfy the Phase 1 training gate.
+run.
+
+A wins-only control used the same 31 completed training games and 40,500
+samples in both arms. After two epochs, the blended Brier score was **0.22474**
+versus **0.54459** for terminal-only; validation policy loss was 0.52664 versus
+0.52019. Sample-weighted legal top-1 was about 82% for both, and pre-mask legal
+mass was 3.77% versus 3.33%. Each arm took about 56–57 minutes. Both checkpoint
+manifests and training/validation memberships verified. The control supports
+keeping blended targets for the next qualification run. Its artifacts are in
+`value-target-calibration-wins-only/`. These calibrations do not establish
+strength or satisfy the Phase 1 training gate.
