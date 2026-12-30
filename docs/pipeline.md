@@ -224,3 +224,24 @@ the lower achieved search budget. Peak sampled host RAM for those runs was
 are under `retry-serial-pending1/phase1-profile/` in the local pilot run root.
 D1 remains open: the failed eight-worker run, equal-search calibration and
 training-memory sizing have not been qualified.
+
+### Mini value-target calibration (2026-12-30)
+
+Both runs started from the verified Mini Gen1 weights and trained for two
+epochs with the same seed, batch size 16, learning rate `1e-4`, and 32
+serial profiling games. They used the same independently allocated 20-game
+validation split (9,816 samples). The two epoch-2 checkpoints reloaded on CPU.
+
+| Target | Training samples | Epoch-2 terminal-outcome Brier | Epoch-2 policy loss | Training time |
+| --- | ---: | ---: | ---: | ---: |
+| Blended | 40,518 | 0.23159 | 0.52232 | 56.7 min |
+| Terminal only | 39,192 | 0.44971 | 0.52200 | 55.5 min |
+
+The blended run had a lower Brier score; the aggregate policy losses were
+similar. The terminal-only trainer omitted 1,326 rows without terminal targets
+from a game that reached the turn cap, so this first comparison also measures
+the effect of different training rows. Both runs' stage-level policy loss,
+masked legal top-1, and pre-mask legal mass are in their `checkpoints/stats.jsonl`
+files under `value-target-calibration-frozen-validation/` in the local pilot
+run. A wins-only control removes that game from both arms. These calibrations
+do not establish strength or satisfy the Phase 1 training gate.
