@@ -258,9 +258,18 @@ solved earlier. No decision reached the time ceiling. The results are in
 
 At that self-play rate, 100 games would take about 13 hours, with roughly 18
 hours as an upper planning estimate from the observed variation across the
-eight games. Neither that margin nor a complete Phase 1 allocation fits the
-remaining pilot window. D1 remains open for representative self-play at a
+eight games. That margin did not fit the original pilot window. D1 remains
+open for representative self-play at a
 qualified search budget; D2 remains open for the full training gate.
+
+With the extended compute budget, a matched 12-game-per-setting self-play
+trial compared one and two workers on identical setup seeds at the same
+64-visit cap. Both arms completed all games, drained both queues, and reached
+64 total root visits or solved early on every decision. Serial ran at 6.90
+games/hour versus 6.16 for two workers; leaf p95 was 83 ms versus 90 ms. Two
+workers handled more decisions on these seeds (8,436 versus 6,576), so this is
+a measured game-throughput comparison, without a claim about equal search
+work or strength. The fresh 100-game D1 qualification uses serial self-play.
 
 ### Mini value-target calibration (2026-12-30)
 
