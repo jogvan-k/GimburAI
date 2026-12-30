@@ -244,6 +244,22 @@ training samples, a planning estimate rather than a measured peak at that
 size. The 70% RAM threshold is about 21.9 GiB on this host. The measurement and
 input digests are in `training-rss-calibration/` in the local pilot run.
 
+A fresh serial sizing run verified **100/100 arena games** across 50 seat-swap
+pairs, at 87.9 games/hour. It achieved 64 visits on all 5,664 neural searches
+with no fallbacks and zero outstanding inference requests. The separate
+eight-game self-play preflight accepted all eight with no rejections, applied
+121,863 leaf evaluations without errors or fallbacks, and drained both queues.
+It ran at 7.8 games/hour and averaged 31.5 actual visits per decision with the
+64-visit cap and 10-second ceiling. Only eight of 3,895 recorded decisions
+reached the cap, so the arena's achieved visit budget does not carry over to
+self-play. The results are in `serial-fixed-visit-sizing/`.
+
+At that self-play rate, 100 games would take about 13 hours, with roughly 18
+hours as an upper planning estimate from the observed variation across the
+eight games. Neither that margin nor a complete Phase 1 allocation fits the
+remaining pilot window. D1 remains open for representative self-play at a
+qualified search budget; D2 remains open for the full training gate.
+
 ### Mini value-target calibration (2026-12-30)
 
 Both runs started from the verified Mini Gen1 weights and trained for two
