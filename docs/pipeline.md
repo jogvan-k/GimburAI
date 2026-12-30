@@ -225,6 +225,15 @@ are under `retry-serial-pending1/phase1-profile/` in the local pilot run root.
 D1 remains open: the failed eight-worker run, equal-search calibration and
 training-memory sizing have not been qualified.
 
+A matched follow-up played eight games per setting on the same four board
+blocks against greedy, with a 64-visit cap and a 10-second decision ceiling.
+Serial completed 8/8 valid games in 418 seconds and achieved exactly 64
+visits on all 587 neural search decisions. Four workers returned only 2/8
+valid games in 633 seconds; six attempts were rejected by the inference
+failure guardrail. Both inference servers drained, but the four-worker run
+does not qualify as an equal-search comparison. Artifacts are in
+`equal-search-calibration/` in the local pilot run.
+
 ### Mini value-target calibration (2026-12-30)
 
 Both runs started from the verified Mini Gen1 weights and trained for two
