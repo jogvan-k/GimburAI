@@ -249,10 +249,12 @@ pairs, at 87.9 games/hour. It achieved 64 visits on all 5,664 neural searches
 with no fallbacks and zero outstanding inference requests. The separate
 eight-game self-play preflight accepted all eight with no rejections, applied
 121,863 leaf evaluations without errors or fallbacks, and drained both queues.
-It ran at 7.8 games/hour and averaged 31.5 actual visits per decision with the
-64-visit cap and 10-second ceiling. Only eight of 3,895 recorded decisions
-reached the cap, so the arena's achieved visit budget does not carry over to
-self-play. The results are in `serial-fixed-visit-sizing/`.
+It ran at 7.8 games/hour and averaged 31.5 **new** visits per decision with the
+64-visit cap and 10-second ceiling. Unlike the one-ply arena player, self-play
+reuses the search tree. The exported `simulations` field includes inherited
+visits: 3,849 of 3,895 roots reached 64 total visits, and the other 46 were
+solved earlier. No decision reached the time ceiling. The results are in
+`serial-fixed-visit-sizing/`.
 
 At that self-play rate, 100 games would take about 13 hours, with roughly 18
 hours as an upper planning estimate from the observed variation across the
