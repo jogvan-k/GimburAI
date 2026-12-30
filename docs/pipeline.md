@@ -234,6 +234,16 @@ failure guardrail. Both inference servers drained, but the four-worker run
 does not qualify as an equal-search comparison. Artifacts are in
 `equal-search-calibration/` in the local pilot run.
 
+A training-memory check verified and loaded 400 distinct recorded Mini games,
+expanded 617,190 replay samples plus 9,816 frozen validation samples, and ran
+32 training and 32 validation batches without publishing a model. Process RSS
+peaked at 2,571 MiB after loading, 4,266 MiB after expansion, and 5,118 MiB after
+batch execution. Training throughput was 24.9 samples/second. Scaling that
+single peak by the sample count gives about 8.1 GiB per million augmented
+training samples, a planning estimate rather than a measured peak at that
+size. The 70% RAM threshold is about 21.9 GiB on this host. The measurement and
+input digests are in `training-rss-calibration/` in the local pilot run.
+
 ### Mini value-target calibration (2026-12-30)
 
 Both runs started from the verified Mini Gen1 weights and trained for two
