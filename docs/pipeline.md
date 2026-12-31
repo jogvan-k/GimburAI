@@ -316,4 +316,24 @@ mass was 3.77% versus 3.33%. Each arm took about 56–57 minutes. Both checkpoin
 manifests and training/validation memberships verified. The control supports
 keeping blended targets for the next qualification run. Its artifacts are in
 `value-target-calibration-wins-only/`. These calibrations do not establish
-strength or satisfy the Phase 1 training gate.
+strength on their own.
+
+### Mini three-generation training qualification (2026-12-31)
+
+The blended-target run verified 24 games per replay generation and a separate
+20-game frozen validation set. After sampling and rotations, the 79,446
+training samples were 33,624 Gen0 (42.3%), 24,702 Gen1 (31.1%), and 21,120
+Gen2 (26.6%); equal game caps gave unequal sample shares. The training games
+recorded 601,212 applied leaf evaluations with no inference errors or fallbacks.
+
+Training took 6.49 hours and stopped after epoch 7, five epochs without
+improvement. The retained epoch-2 model reloaded on CPU and matched its
+manifest (`d66ea999a372d2cc213e8f28fba134bc242453a1b87a773a7f6cf3bb5c745917`).
+On 9,816 validation samples, it had loss 0.92137, terminal-outcome Brier
+0.24202, and policy loss 0.50896. Sample-weighted masked legal top-1 was
+84.68%, with 3.59% pre-mask legal mass. The full breakdown across 15 validation
+stages, resolved config and checkpoint manifest are in
+`three-generation-training-qualification/` in the local pilot run.
+
+This verifies the Mini training settings. The checkpoint remains a training
+artifact; no promotion or Phase 1 allocation was made.
