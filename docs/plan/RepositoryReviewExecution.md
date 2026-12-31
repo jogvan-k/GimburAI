@@ -72,6 +72,8 @@ Provision the frozen mini validation suite from its own allocation. Run `python 
 
 **Needs:** C7 and D1–D2 before phase 1; then pass each phase before advancing. Use fresh run directories and a fresh baseline at every shape change. Any transfer of compatible blocks or embeddings gets a separate equal-cost trial with incompatible heads/positions and optimizer reset. The figures below are initial screening allocations, including bootstrap in the generation count; confirmatory games can be additional. Label each scoreboard with rules ID, information access and trading contract.
 
+**Larger-map gate:** Keep curriculum allocations on `mini_2p` until a model wins strictly more than 50% of all valid games against the frozen greedy baseline in a predeclared, seat-balanced two-player Mini confirmatory match. Draws are reported separately and do not count as wins for this threshold. This requirement is in addition to the existing arena and frozen-bootstrap gates. The current 64-visit Gen1 benchmark is 35/100 wins against greedy, so larger maps remain blocked.
+
 - [ ] **Phase 1 · `mini_2p`.** 4 × 500 self-play games, 64 visits, 1,200 arena games. Meet the arena gate; beat greedy and improve on the frozen bootstrap with neural search.
 - [ ] **Phase 2 · `small_2p`.** 4 × 1,000 self-play games, 128 visits, 1,600 arena games. Meet the arena gate and beat equal-time unassisted MCTS.
 - [ ] **Phase 3 · `small_3p`.** 4 × 1,500 self-play games, 128 visits, 2,400 arena games. Meet the arena gate against a mixed lineup and pass all seat-permutation fixtures.
