@@ -260,7 +260,7 @@ At that self-play rate, 100 games would take about 13 hours, with roughly 18
 hours as an upper planning estimate from the observed variation across the
 eight games. That margin did not fit the original pilot window. D1 remains
 open for representative self-play at a
-qualified search budget; D2 remains open for the full training gate.
+qualified search budget at that point.
 
 With the extended compute budget, a matched 12-game-per-setting self-play
 trial compared one and two workers on identical setup seeds at the same
@@ -269,7 +269,24 @@ trial compared one and two workers on identical setup seeds at the same
 games/hour versus 6.16 for two workers; leaf p95 was 83 ms versus 90 ms. Two
 workers handled more decisions on these seeds (8,436 versus 6,576), so this is
 a measured game-throughput comparison, without a claim about equal search
-work or strength. The fresh 100-game D1 qualification uses serial self-play.
+work or strength.
+
+**Mini D1 qualification (2026-12-31).** Serial self-play accepted 100/100
+games in 16.63 hours (6.01 games/hour), including four labeled gameplay
+timeouts. No game had an inference error or fallback. Both queues drained
+after applying 2,002,478 leaf evaluations. At the 64-visit cap and 10-second
+ceiling, 63,535 search roots reached the cap and 367 resolved early; none
+remained unresolved below it. The run added 2,010,396 visits (33.6/s) and
+recorded 17,119 duplicate positions among 63,902 decision rows. Prior/leaf
+p95 was 17.8/82.5 ms and mean batch occupancy was 1.00/3.36. Game files and
+their fresh allocations verified in `qualified-self-play-sizing/workers-1/`.
+
+Plan for serial self-play and use the same serial 64-visit budget for both
+arena competitors. At the measured rates, 500 neural self-play games alone
+take about **83 host hours** and **1.46 GB** of JSON; 1,200 arena games take
+about **14 host hours** at the measured 87.9 games/hour. These estimates
+exclude bootstrap, training, confirmation and runtime margin. Even a single
+500-game neural generation does not fit the remaining compute window.
 
 ### Mini value-target calibration (2026-12-30)
 
