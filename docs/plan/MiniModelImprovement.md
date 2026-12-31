@@ -157,6 +157,33 @@ screen used greedy after setup; its result does not generalize to D2 handling
 both phases. Retain Gen1 as the reference and keep candidate comparisons in
 normal play until there is evidence to justify a full-game follow-up.
 
+### Checkpoint screen: guidance modes
+
+These normal-play arms shared the same boards and used greedy setup. Times
+exclude warm-up. Paired intervals resample complete board pairs.
+
+| Checkpoint and guidance | Wins / 32 | Seat 1 | Seat 2 | Total visits | Time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gen1 combined | 12 | 10/16 | 2/16 | 161,600 | 41.2 min |
+| Gen1 prior-only | 14 | 9/16 | 5/16 | 270,464 | 75.1 min |
+| Gen1 value-only | 14 | 11/16 | 3/16 | 169,024 | 37.0 min |
+| Gen0 prior-only | 11 | 7/16 | 4/16 | 242,944 | 56.4 min |
+
+Gen1 prior-only and value-only each gained 6.25 percentage points over
+combined, with intervals of −12.50 to +28.13 and −15.63 to +28.13,
+respectively. Gen0 prior-only was 9.38 points behind Gen1 prior-only
+(−28.13 to +6.25). No guidance change is supported by this screen. Gen1
+value-only is the cheaper single-head candidate for a follow-up.
+
+All 256 games in the checkpoint screen were valid. Routing matched the
+configured modes and both queues drained with no failures. The original
+postprocessor flagged both prior-only arms because it treated every prior
+request as a root search. Prior-only also requests priors below the root.
+The audit verified the raw games and allocations, routing, and total visits;
+exact per-root visit parity remains unverified for the single-head arms. The
+original output and separate audit are preserved in
+`diagnostics/mini-checkpoint-screen/` under the local pilot run.
+
 ### Build/trade weighting: training results
 
 Both two-epoch runs used the same 79,446 training samples and 9,816 frozen
