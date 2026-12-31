@@ -135,3 +135,24 @@ are met.
   Compare the candidate with the control on paired boards. This allocation
   provides development evidence only; it cannot clear the larger-map or
   promotion gate.
+
+### Checkpoint screen: combined guidance
+
+Each arm completed all 32 games on the same 16 fresh seat-swap pairs. Every
+neural search reached 64 visits, with no inference failures or fallbacks and
+both queues drained. The phase-only arms used greedy for setup.
+
+| Checkpoint and scope | Wins / 32 | Seat 1 | Seat 2 | 64-visit searches |
+| --- | ---: | ---: | ---: | ---: |
+| Gen1, normal play | 12 | 10/16 | 2/16 | 2,525 |
+| D2, normal play | 10 | 8/16 | 2/16 | 3,268 |
+| Gen1, full game | 11 | 9/16 | 2/16 | 1,968 |
+| D2, full game | 2 | 0/16 | 2/16 | 2,388 |
+
+D2 was 6.25 percentage points behind Gen1 in normal play (descriptive paired
+95% interval: −28.13 to +15.63) and 28.13 points behind in the full game
+(−46.88 to −9.38). On these same boards, adding D2's setup to its normal play
+reduced its win rate by 25 points (−43.75 to −6.25). The earlier placement-only
+screen used greedy after setup; its result does not generalize to D2 handling
+both phases. Retain Gen1 as the reference and keep candidate comparisons in
+normal play until there is evidence to justify a full-game follow-up.
