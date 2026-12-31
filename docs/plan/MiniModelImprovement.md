@@ -156,3 +156,21 @@ reduced its win rate by 25 points (−43.75 to −6.25). The earlier placement-o
 screen used greedy after setup; its result does not generalize to D2 handling
 both phases. Retain Gen1 as the reference and keep candidate comparisons in
 normal play until there is evidence to justify a full-game follow-up.
+
+### Build/trade weighting: training results
+
+Both two-epoch runs used the same 79,446 training samples and 9,816 frozen
+validation samples. Their checkpoint digests, resolved settings, and split
+membership verified. The uniform control exactly reproduced D2's weights.
+The weighted arm gave 10,506 build/trade choice rows a weight of 1.1593 and
+13,854 other choice rows a weight of 0.8792, preserving total choice weight.
+
+| Policy row weighting | Best epoch | Validation loss | Terminal Brier | Build/trade choice top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| Uniform control | 2 | 0.92137 | 0.24202 | 64.18% |
+| Balanced build/trade | 2 | 0.92467 | 0.24566 | 63.37% |
+
+The balanced weighting did not improve the audited validation metrics. The
+candidate screen will test whether it nonetheless helps against greedy. The
+training runs took 2.09 and 2.07 hours, respectively, and their artifacts are
+in `diagnostics/mini-policy-ablation/` under the local pilot run.
