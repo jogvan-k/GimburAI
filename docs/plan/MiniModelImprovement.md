@@ -43,6 +43,25 @@ The arena interval uses 10,000 resamples of the 50 board pairs.
   better. Real priors and values vary. Compare root-action coverage and win
   rate before attributing the result to the network architecture.
 
+### Checkpoint comparison on the frozen split
+
+All three checkpoints were evaluated on the same rotated validation samples.
+Top-1 columns exclude forced decisions and count a tie with the teacher's visit
+leader as correct. Brier is against terminal game outcomes; lower is better.
+
+| Checkpoint | Choice top-1 (4,296) | Build/trade choice top-1 (1,974) | Terminal Brier (9,816) | Normal-play Brier (9,444) |
+| --- | ---: | ---: | ---: | ---: |
+| Gen0 | 70.74% | 72.59% | 0.27876 | 0.27111 |
+| Gen1 | 66.20% | 64.89% | 0.23531 | 0.22570 |
+| D2 | 65.43% | 64.18% | 0.24202 | 0.23275 |
+
+Gen0 most closely matches the policy targets, which came from non-neural
+search; Gen1 best predicts the terminal result. D2 improves first-settlement
+agreement over Gen1 (50.42% vs. 37.92%) without a measured gain in the
+placement-only screen below. Keep Gen0 as a policy reference and Gen1 as the
+value reference when testing guidance modes. These results do not rank the
+checkpoints by win rate.
+
 ## Placement-only development screen
 
 Each arm used the same 16 fresh boards with seat swaps. The focal player used
