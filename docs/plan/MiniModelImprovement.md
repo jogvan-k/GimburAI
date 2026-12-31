@@ -43,15 +43,42 @@ The arena interval uses 10,000 resamples of the 50 board pairs.
   better. Real priors and values vary. Compare root-action coverage and win
   rate before attributing the result to the network architecture.
 
+## Placement-only development screen
+
+Each arm used the same 16 fresh boards with seat swaps. The focal player used
+the listed setup strategy and greedy for normal play; the opponent used greedy
+throughout. The setup families were disjoint from the sizing arena, frozen
+validation, and the checked training exports. Both neural arms reached 64
+visits for each of the two setup choices in every game.
+
+| Focal setup | Wins / 32 | Seat 1 | Seat 2 | Change vs. greedy setup (paired 95% interval) |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy control | 16 | 13/16 | 3/16 | — |
+| Gen1 + search | 16 | 10/16 | 6/16 | 0 pp (−18.75 to +18.75) |
+| D2 + search | 15 | 10/16 | 5/16 | −3.13 pp (−18.75 to +12.50) |
+
+The paired setup screen shows no clear overall advantage for either checkpoint.
+Greedy also exhibited a large first-seat advantage on these boards, so the
+larger arena's seat gap cannot be attributed to the neural model alone. The
+placement result makes normal play and value guidance the next places to
+isolate. It does not rule out a setup improvement.
+
+All 96 games in the warmed screen were valid; the neural arms had no fallback
+or queue failures, and both inference queues drained. The first, cold attempt
+lost a game to the inference guardrail and is excluded in full. Both attempts
+are preserved in the local run's `diagnostics/mini-placement-screen*` directories.
+
 ## Order of experiments
 
 1. **Separate the model from the search.** Run Gen1 and the retained D2
    checkpoint against the same frozen greedy player on fresh, seat-swapped
    boards. Hold the 64-visit budget, depth, timing, exploration, rules, and
-   information access fixed. Separately test `nn-one-ply-placement` and
-   `nn-one-ply-main-game` against greedy to localize any deficit. If needed, use
-   prior-only and value-only on the same development boards; prior-only uses
-   score-based leaf evaluation at depth zero rather than neural values.
+   information access fixed. Add `nn-one-ply-main-game` against greedy to
+   complement the placement-only screen. If needed, use prior-only and
+   value-only on the same development boards; prior-only uses score-based leaf
+   evaluation at depth zero rather than neural values. At the measured serial
+   arena rate, two 32-game full-game arms cost about 44 minutes before warm-up
+   and runtime margin. Use this size to screen, not to decide promotion.
 2. **If setup is weak, test wider search before retraining.** Keep the checkpoint
    and setup visit cap fixed and give each legal setup action an initial visit
    before normal PUCT. Compare opening strength against greedy and log root
