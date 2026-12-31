@@ -98,6 +98,7 @@ class TrainConfig:
     mcts_value_weight_start: float = 0.9
     mcts_value_weight_end: float = 0.1
     value_target_mode: str = "blend"
+    policy_row_weighting: str = "uniform"
     victory_point_sampling_statistic: str = "median"
     victory_point_sampling_upper_percentage: float = 0.10
 
@@ -1370,6 +1371,7 @@ def _step_train(
         "mctsValueWeightStart": tr.mcts_value_weight_start,
         "mctsValueWeightEnd": tr.mcts_value_weight_end,
         "valueTargetMode": tr.value_target_mode,
+        "policyRowWeighting": tr.policy_row_weighting,
         "victoryPointSamplingStatistic": tr.victory_point_sampling_statistic,
         "victoryPointSamplingUpperPercentage": tr.victory_point_sampling_upper_percentage,
         "checkpointRetention": tr.checkpoint_retention,

@@ -520,6 +520,23 @@ def load_samples(
 # ── Dataset ──────────────────────────────────────────────────────────
 
 
+def _balanced_build_trade_weights(masks: torch.Tensor, cfg: GameConfig) -> torch.Tensor:
+    """Split choice-row policy weight equally between build/trade and other choices."""
+    choices = masks.sum(dim=1) > 1
+    offsets = cfg.policy_offsets
+    build_trade = masks[:, offsets.buy_trade : offsets.play_dev_card].any(dim=1)
+    build_trade_choices = choices & build_trade
+    other_choices = choices & ~build_trade
+    build_trade_count = int(build_trade_choices.sum())
+    other_count = int(other_choices.sum())
+    weights = torch.ones(len(masks))
+    if build_trade_count and other_count:
+        weight_per_group = (build_trade_count + other_count) / 2
+        weights[build_trade_choices] = weight_per_group / build_trade_count
+        weights[other_choices] = weight_per_group / other_count
+    return weights
+
+
 class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
     """PyTorch dataset backed by a list of game records.
 
@@ -542,6 +559,7 @@ class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
         victory_point_sampling_upper_percentage: float = 0.10,
         terminal_values_only: bool = False,
         include_terminal_labels: bool = False,
+        balance_build_trade: bool = False,
     ) -> None:
         tok = StateTokenizer(cfg)
         self.sample_counts = SampleCounts()
@@ -562,6 +580,10 @@ class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
         self._value_targets = [sample[1] for sample in raw]
         self._policy_targets = [sample[2] for sample in raw]
         self._legal_masks = [sample[3] for sample in raw]
+        self._policy_weights = (
+            _balanced_build_trade_weights(torch.stack(self._legal_masks), cfg)
+            if balance_build_trade and self._legal_masks else None
+        )
 
     def __len__(self) -> int:
         return len(self._tokens)
@@ -574,5 +596,7 @@ class SimulationDataset(Dataset[tuple[torch.Tensor, ...]]):
             self._legal_masks[idx],
         )
         if self._terminal_labels is not None:
-            return (*sample, self._terminal_labels[idx])
+            sample = (*sample, self._terminal_labels[idx])
+        if self._policy_weights is not None:
+            sample = (*sample, self._policy_weights[idx])
         return sample

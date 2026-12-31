@@ -37,10 +37,17 @@ LossFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def masked_soft_target_cross_entropy(
-    logits: torch.Tensor, targets: torch.Tensor, legal_mask: torch.Tensor
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    legal_mask: torch.Tensor,
+    row_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Cross entropy for dense soft targets over legal actions only."""
-    _, _, per_sample = masked_policy_terms(logits, targets, legal_mask)
+    valid, _, per_sample = masked_policy_terms(logits, targets, legal_mask)
+    if row_weights is not None:
+        # The weights are normalized across the training dataset. Keep the
+        # original batch denominator so early/late batches use the same scale.
+        per_sample = per_sample * row_weights[valid]
     return per_sample.mean() if per_sample.numel() else logits.sum() * 0.0
 
 

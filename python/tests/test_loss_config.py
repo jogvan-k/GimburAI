@@ -41,6 +41,17 @@ def test_masked_soft_target_cross_entropy_ignores_illegal_logits() -> None:
     assert logits.grad[0, 2] == 0
 
 
+def test_weighted_policy_loss_preserves_valid_row_denominator() -> None:
+    logits = torch.zeros(3, 2, requires_grad=True)
+    targets = torch.tensor([[1.0, 0.0], [0.0, 0.0], [1.0, 0.0]])
+    legal = torch.tensor([[True, True], [False, False], [True, False]])
+
+    loss = masked_soft_target_cross_entropy(logits, targets, legal, torch.tensor([2., 2., 1.]))
+    assert loss.item() == pytest.approx(torch.log(torch.tensor(2.)).item())
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.tensor([[-0.5, 0.5], [0., 0.], [0., 0.]]))
+
+
 # ---------------------------------------------------------------------------
 # LossConfig defaults
 # ---------------------------------------------------------------------------

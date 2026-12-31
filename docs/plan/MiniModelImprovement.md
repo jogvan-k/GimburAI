@@ -116,3 +116,22 @@ Use the development results to choose a single candidate for the existing
 Stay on Mini until a predeclared confirmatory match clears the **strictly
 greater than 50%** greedy win threshold and the existing promotion conditions
 are met.
+
+## Active Mini development allocation
+
+- **Checkpoint and guidance screen:** 16 fresh seat-swap pairs per arm. Compare
+  Gen1 and D2 during normal play and through the full game. Compare Gen1
+  combined, prior-only, and value-only in normal play; include Gen0 prior-only
+  as a policy reference and greedy-versus-greedy as the seat control. Use one
+  serial worker, the frozen greedy opponent, and the same 64-visit cap. Record
+  actual visits, per-seat wins, paired board intervals, and inference failures.
+- **Paired training experiment:** two epochs per arm, with the same Gen1
+  initialization, 24 games per replay generation, 20 frozen validation games,
+  blended value targets, shuffle seed, and batch size. Compare uniform policy
+  weighting with `balanced-build-trade`. Select checkpoints using the same
+  unweighted validation loss and audit sample membership and checkpoint digests.
+- **Candidate screen:** use a second fresh 16-pair schedule to measure both
+  trained arms and the frozen Gen1 reference during normal play, against greedy.
+  Compare the candidate with the control on paired boards. This allocation
+  provides development evidence only; it cannot clear the larger-map or
+  promotion gate.

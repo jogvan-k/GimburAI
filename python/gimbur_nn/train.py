@@ -116,6 +116,7 @@ _CONFIG_KEYS: dict[str, str] = {
     "maxGames": "max_games",
     "valueLossWeight": "value_loss_weight",
     "policyLossWeight": "policy_loss_weight",
+    "policyRowWeighting": "policy_row_weighting",
     "mctsValueWeightStart": "mcts_value_weight_start",
     "mctsValueWeightEnd": "mcts_value_weight_end",
     "valueTargetMode": "value_target_mode",
@@ -167,7 +168,9 @@ def _apply_config(args: argparse.Namespace, config: dict[str, object]) -> None:
 # ── Argument parsing ─────────────────────────────────────────────────
 
 
-def _build_dataset(games: list[dict], game_cfg, args: argparse.Namespace) -> SimulationDataset:
+def _build_dataset(
+    games: list[dict], game_cfg, args: argparse.Namespace, *, balance_build_trade: bool = False,
+) -> SimulationDataset:
     return SimulationDataset(
         games,
         game_cfg,
@@ -177,6 +180,7 @@ def _build_dataset(games: list[dict], game_cfg, args: argparse.Namespace) -> Sim
         victory_point_sampling_upper_percentage=args.victory_point_sampling_upper_percentage,
         terminal_values_only=args.value_target_mode == "terminal-only",
         include_terminal_labels=args.checkpoint_dir is not None,
+        balance_build_trade=balance_build_trade,
     )
 
 
@@ -259,6 +263,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--value-loss-weight", type=float, default=1.0)
     parser.add_argument("--policy-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--policy-row-weighting", choices=("uniform", "balanced-build-trade"), default="uniform",
+        help="Optionally balance build/trade and other choice rows in the training policy loss.",
+    )
     parser.add_argument("--mcts-value-weight-start", type=float, default=0.9)
     parser.add_argument("--mcts-value-weight-end", type=float, default=0.1)
     parser.add_argument("--value-target-mode", choices=("blend", "terminal-only"), default="blend")
@@ -362,6 +370,7 @@ _ARG_DEFAULTS: dict[str, object] = {
     "log_interval": 50,
     "value_loss_weight": 1.0,
     "policy_loss_weight": 1.0,
+    "policy_row_weighting": "uniform",
     "mcts_value_weight_start": 0.9,
     "mcts_value_weight_end": 0.1,
     "value_target_mode": "blend",
@@ -504,6 +513,9 @@ def _training_signature(args: argparse.Namespace, *partitions: list[dict]) -> st
         "max_games", "epochs", "log_interval", "validation_data",
     }
     parameters = {key: getattr(args, key) for key in _ARG_DEFAULTS if key not in runtime_keys}
+    if parameters["policy_row_weighting"] == "uniform":
+        # Preserve signatures of checkpoints made before this opt-in was added.
+        del parameters["policy_row_weighting"]
     return json_digest({
         "parameters": parameters,
         "source": args.source_sha256,
@@ -559,6 +571,7 @@ def _run_epoch(
     value_loss_weight: float = 1.0,
     policy_loss_weight: float = 1.0,
     metrics: EpochMetrics | None = None,
+    weighted_policy_rows: bool = False,
 ) -> tuple[float, float, float]:
     """Run one epoch (train or eval).
 
@@ -590,7 +603,8 @@ def _run_epoch(
             value_loss = soft_target_cross_entropy(output["value"], value_targets)
             legal_mask = batch[3].to(device)
             policy_loss = masked_soft_target_cross_entropy(
-                output["policy"], policy_targets, legal_mask
+                output["policy"], policy_targets, legal_mask,
+                row_weights=batch[-1].to(device) if weighted_policy_rows else None,
             )
             loss = value_loss_weight * value_loss + policy_loss_weight * policy_loss
             if metrics is not None:
@@ -645,6 +659,9 @@ def main() -> None:
         raise SystemExit("Error: --model-config is required (via CLI or config file).")
     if args.value_target_mode not in {"blend", "terminal-only"}:
         raise SystemExit("Error: valueTargetMode must be blend or terminal-only.")
+    if args.policy_row_weighting not in {"uniform", "balanced-build-trade"}:
+        raise SystemExit("Error: policyRowWeighting must be uniform or balanced-build-trade.")
+    balance_build_trade = args.policy_row_weighting == "balanced-build-trade"
 
     game_cfg = CONFIGS_BY_NAME[args.game_config]
     model_cfg = MODEL_CONFIGS_BY_NAME[args.model_config]
@@ -755,7 +772,9 @@ def main() -> None:
     if resume_signature is not None and resume_signature != signature:
         raise SystemExit("Error: epoch checkpoint training inputs or settings have changed.")
 
-    train_dataset = _build_dataset(train_games, game_cfg, args)
+    train_dataset = _build_dataset(
+        train_games, game_cfg, args, balance_build_trade=balance_build_trade,
+    )
     print(f"Train: {len(train_games):,} games -> {len(train_dataset):,} samples")
 
     val_dataset: SimulationDataset | None = None
@@ -826,6 +845,7 @@ def main() -> None:
             value_loss_weight=args.value_loss_weight,
             policy_loss_weight=args.policy_loss_weight,
             metrics=train_metrics,
+            weighted_policy_rows=balance_build_trade,
         )
 
         label = f"{epoch}/{max_epochs}" if max_epochs else str(epoch)

@@ -10,6 +10,7 @@ import torch
 
 from gimbur_nn.data_loader import (
     SimulationDataset,
+    _balanced_build_trade_weights,
     _normalize_wins,
     _scheduled_mcts_value_weight,
     _select_state_entries,
@@ -21,6 +22,18 @@ from gimbur_nn.data_loader import (
 )
 from gimbur_nn.game_config import MINI_2P
 from gimbur_nn.state_tokenizer import StateTokenizer
+
+
+def test_build_trade_weights_preserve_total_choice_weight() -> None:
+    config = MINI_2P
+    legal = torch.zeros(6, config.policy_size, dtype=torch.bool)
+    legal[:3, :2] = True
+    legal[3, [0, config.policy_offsets.buy_trade]] = True
+    legal[4, config.policy_offsets.buy_trade] = True
+
+    weights = _balanced_build_trade_weights(legal, config)
+    torch.testing.assert_close(weights, torch.tensor([2 / 3, 2 / 3, 2 / 3, 2., 1., 1.]))
+    torch.testing.assert_close(_balanced_build_trade_weights(legal[:3], config), torch.ones(3))
 
 # ---------------------------------------------------------------------------
 # Helpers

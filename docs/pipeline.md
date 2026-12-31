@@ -75,6 +75,16 @@ and checkpoint manifest include actual game and sample counts.
 game outcomes and exact solved values; it skips timeout rows without either.
 Epoch stats report stage-level policy loss, legal top-1, pre-mask legal mass,
 sample throughput and value Brier score against the observed terminal outcomes.
+They also report policy metrics restricted to positions with multiple legal
+actions, by stage and by availability of a build, bank trade or end turn.
+These action groups can overlap.
+
+`train.policyRowWeighting` defaults to `uniform`. `balanced-build-trade`
+allocates half the choice-row policy weight to states with a legal buy, build
+or bank trade, and half to other states with multiple legal actions, when both
+groups are present. It preserves the total choice-row weight, trains the value
+head on the original samples, and leaves validation and checkpoint selection
+unweighted. The standalone trainer also accepts `--policy-row-weighting`.
 
 ## Serving
 
