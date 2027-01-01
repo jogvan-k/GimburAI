@@ -208,6 +208,10 @@ internal static class RootCommandFactory
             Description = "Stop MCTS expansion at the placement/main-game boundary (RollDiceAction). " +
                           "The game loop ends when the best action is a HorizonAction.",
         };
+        var greedySeatOption = new Option<int>("--greedy-seat")
+        {
+            Description = "Use the benchmark greedy player in seat 1 or 2 for full-game Mini neural simulation (0: self-play).",
+        };
 
         var parallelismOption = new Option<int>("--parallelism")
         {
@@ -247,6 +251,7 @@ internal static class RootCommandFactory
           priorOption,
           nnUrlOption,
           placementOnlyOption,
+          greedySeatOption,
           parallelismOption,
           maxPendingEvaluationsOption,
           leafEvaluationTimeoutOption,
@@ -279,6 +284,7 @@ internal static class RootCommandFactory
             bool prior = parseResult.GetValue(priorOption);
             string nnUrl = parseResult.GetValue(nnUrlOption)!;
             bool placementOnly = parseResult.GetValue(placementOnlyOption);
+            int greedySeat = parseResult.GetValue(greedySeatOption);
             int parallelism = parseResult.GetValue(parallelismOption);
             int maxPendingEvaluations = parseResult.GetValue(maxPendingEvaluationsOption);
             int leafEvaluationTimeoutMs = parseResult.GetValue(leafEvaluationTimeoutOption);
@@ -347,6 +353,8 @@ internal static class RootCommandFactory
                     nnUrl = ConfigLoader.GetString(cfg, "nnUrl") ?? nnUrl;
                 if (!WasProvided(parseResult, "--placement-only"))
                     placementOnly = ConfigLoader.GetBool(cfg, "placementOnly") ?? placementOnly;
+                if (!WasProvided(parseResult, "--greedy-seat"))
+                    greedySeat = ConfigLoader.GetInt(cfg, "greedySeat") ?? greedySeat;
                 if (!WasProvided(parseResult, "--parallelism"))
                     parallelism = ConfigLoader.GetInt(cfg, "parallelism") ?? parallelism;
                 if (!WasProvided(parseResult, "--max-pending-evaluations"))
@@ -410,6 +418,7 @@ internal static class RootCommandFactory
                 Prior = prior,
                 NnUrl = nnUrl,
                 PlacementOnly = placementOnly,
+                GreedySeat = greedySeat,
                 Parallelism = parallelism,
                 MaxPendingEvaluations = maxPendingEvaluations,
                 LeafEvaluationTimeoutMs = leafEvaluationTimeoutMs,

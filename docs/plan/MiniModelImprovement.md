@@ -353,3 +353,33 @@ Keep the teacher search, replay size, value-target settings and evaluation
 budget fixed. This tests whether training covers the decisions that matter
 against the gate opponent. Use a distinct held-out development schedule for
 the comparison and another fresh allocation for confirmation.
+
+### Opponent-source development pilot
+
+Use 10 fresh two-player Mini setup families, each with the designated Gen1
+teacher in both seats. Play 20 games per arm, serially: Gen1 self-play and
+Gen1 versus frozen benchmark greedy. Use matched setup and environment seeds
+and the qualified Gen1 teacher settings (combined guidance, a 64-total-visit
+cap, default setup search, tree reuse, and the same exploration settings).
+Check the canonical families against both checkpoint generations' complete
+training memberships, frozen validation, prior development arenas, and the
+capacity games before generation. Record the model, rules, source and binary
+digests and preserve raw replay files, including any failed attempts.
+
+Only positive-visit policy rows from the designated Gen1 seat with a valid
+value target enter the new replay. Greedy moves remain in the raw game with
+zero search visits. Within each matched board, seat and total-VP bucket,
+sample the smaller available row count in both arms without replacement,
+then apply the same training and symmetry settings. Audit seeded replay,
+new and total root visits, solved roots, inference failures, queue drain,
+and generation time before fitting. Train two epochs from frozen Gen1 with
+uniform policy weighting, blended value targets, the same 48 older replay
+games, and the same 20-game validation split. Check the effective sample
+count is equal before comparing the models.
+
+Screen both checkpoints and frozen Gen1 in full games against frozen greedy
+on 16 fresh seat-swapped pairs with a common 64-visit cap. Verify that the
+arena families are disjoint from training, validation and past development
+allocations. Compare raw wins by seat and whole-board paired differences;
+use the screen to decide whether either recipe merits further development.
+The screen does not supply confirmatory games or authorize promotion.

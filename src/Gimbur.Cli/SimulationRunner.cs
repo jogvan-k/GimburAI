@@ -71,6 +71,7 @@ internal record SimulationOptions
     public ExportFormat ExportFormat { get; init; } = ExportFormat.Jsonl;
     public ExportType ExportType { get; init; } = ExportType.GameState;
     public bool GreedyPrior { get; init; }
+    public int GreedySeat { get; init; }
     public double GreedyPriorUniformMix { get; init; } = 0.25;
     public double RootDirichletAlpha { get; init; } = 0.3;
     public double RootDirichletEpsilon { get; init; }
@@ -544,6 +545,13 @@ internal class SimulationRunner
         }
         var config = ResolveGameConfig();
         var playerCount = ResolvePlayerCount(config);
+        if (_options.GreedySeat != 0 && (_options.GreedySeat is < 1 or > 2
+            || config != GameConfig.Mini || playerCount != 2 || !_options.Prior
+            || _options.PlacementOnly || _options.ExportType != ExportType.GameState))
+        {
+            Console.Error.WriteLine("Greedy seat must be 1 or 2 in a full-game two-player Mini neural simulation.");
+            return 2;
+        }
         if (_options.Prior)
         {
             using var peer = new NnClient(_options.NnUrl);
@@ -1504,6 +1512,9 @@ internal class SimulationRunner
 
         // Capture the board serialization once (invariant across turns).
         var boardSerialized = state.SerializeBoard();
+        var greedy = _options.GreedySeat == 0 ? null : new GreedyActionSelector();
+        // Keep greedy tie breaks from consuming the teacher's exploration stream.
+        var greedyRandom = greedy is null ? null : new CatanGameRandom(gameSeed).Exploration;
 
         // Total action counter guards against infinite loops from non-advancing
         // actions (e.g., cyclic bank trades) where TurnNumber never increments.
@@ -1531,7 +1542,36 @@ internal class SimulationRunner
             var actions = state.Actions();
             if (actions.Length == 0) break;
 
-            if (actions.Length == 1 && isPlacementPhase)
+            if (greedy is not null && state.CurrentPlayer == _options.GreedySeat)
+            {
+                var chosen = greedy.ChooseAction(state, greedyRandom!)!;
+                var identifier = DescribeAction(chosen);
+                var actionIndex = Array.FindIndex(actions,
+                    action => DescribeAction(UnwrapCoreAction(action)) == identifier);
+                var next = chosen.Sample(rng.Environment, out var outcomeIndex);
+                var outcome = chosen is CatanStochasticAction stochastic && outcomeIndex is int index
+                    ? DescribeOutcome(stochastic, next, index)
+                    : null;
+                var record = CreateUnsearchedStateRecord(state, actions[actionIndex], outcome);
+                var selected = record.Actions[0];
+                var policy = new CatanPolicySerializer(state.Board.Topology, state.PlayerCount);
+                record.Actions.Clear();
+                for (var i = 0; i < actions.Length; i++)
+                {
+                    var action = UnwrapCoreAction(actions[i]);
+                    record.Actions.Add(i == actionIndex ? selected : new StateActionRecord
+                    {
+                        Action = DescribeAction(action),
+                        PolicyIndex = policy.IndexOf(state, action),
+                        Wins = [],
+                        Outcomes = [],
+                    });
+                }
+                states.Add(record);
+                state = next;
+                mctsRoot = AdvanceMctsRoot(mctsRoot, actionIndex, (ICoreState)state);
+            }
+            else if (actions.Length == 1 && isPlacementPhase)
             {
                 // Placement policy training only records genuine decisions.
                 state = UnwrapCoreAction(actions[0]).Sample(rng.Environment);
