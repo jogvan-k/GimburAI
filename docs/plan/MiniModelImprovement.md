@@ -326,3 +326,30 @@ the weights improved. If the screen is inconclusive, retain 64 visits and
 the frozen checkpoint; do not generate a full new self-play batch from it.
 Any finalist must face a separate, predeclared confirmation on fresh two-player
 Mini boards. Do not combine these development games with that allocation.
+
+### Visit-budget result (2027-01-01)
+
+| Gen1 visit cap | Wins / 64 | Seat 1 | Seat 2 | Searches at the exact cap | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 | 24 (37.50%) | 17/32 | 7/32 | 4,178 | 50.6 min |
+| 128 | 27 (42.19%) | 19/32 | 8/32 | 3,887 | 95.5 min |
+
+The paired gain at 128 visits was **4.69 percentage points** (descriptive
+board-paired 95% interval: **−9.38 to +18.75**). It took **1.89×** as long,
+and neither arm beat greedy on this allocation. This is insufficient evidence
+to justify a higher-budget teacher pilot. Keep 64 visits and frozen Gen1 as
+the reference. No new teacher games or checkpoints were produced.
+
+The audit matched the model, binaries and resolved benchmark settings, and
+verified all 32 setup families were disjoint from the frozen training lineage,
+validation, and prior development allocations. All 128 games were valid with
+no draws, timeouts, fallbacks or inference queue failures. Every search hit its
+assigned cap. Artifacts and the paired audit are in `diagnostics/mini-visit-budget/`.
+
+For a future model-quality experiment, change the opponents that supply the
+training positions rather than raising the visit budget: compare homogeneous
+Gen1 self-play with Gen1 playing frozen greedy on matched new seeds and seats.
+Keep the teacher search, replay size, value-target settings and evaluation
+budget fixed. This tests whether training covers the decisions that matter
+against the gate opponent. Use a distinct held-out development schedule for
+the comparison and another fresh allocation for confirmation.
