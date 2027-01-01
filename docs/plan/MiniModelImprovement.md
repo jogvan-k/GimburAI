@@ -201,3 +201,39 @@ The balanced weighting did not improve the audited validation metrics. The
 candidate screen will test whether it nonetheless helps against greedy. The
 training runs took 2.09 and 2.07 hours, respectively, and their artifacts are
 in `diagnostics/mini-policy-ablation/` under the local pilot run.
+
+### Build/trade weighting: candidate arena
+
+All three arms used greedy setup and combined guidance in normal play. The
+audit found that one of the 16 scheduled board families was in the Gen0 model's
+training manifest. Gen0 is an ancestor of all three checkpoints. The original
+96 games are preserved; the held-out comparison excludes both games from that
+board in every arm. The other 15 families were disjoint from the checked
+training, validation, and prior development schedules.
+
+| Checkpoint | Held-out wins / 30 | Seat 1 | Seat 2 | Full schedule wins / 32 |
+| --- | ---: | ---: | ---: | ---: |
+| Frozen Gen1 | 12 | 9/15 | 3/15 | 14 |
+| Uniform control | 10 | 5/15 | 5/15 | 12 |
+| Balanced build/trade | 5 | 2/15 | 3/15 | 6 |
+
+On the held-out pairs, balanced weighting lost **16.67 percentage points**
+against the uniform control (descriptive paired 95% interval: −30.00 to
+−3.33), and 23.33 points against Gen1 (−43.33 to −3.33). The full schedule
+gives the same direction. Keep uniform weighting and the frozen Gen1
+reference. These are development results; no candidate was promoted.
+
+The audit verified the three checkpoint digests, the benchmark binary, and
+the schedule. All 96 games were valid with no draws, timeouts, or inference
+failures. The three arms performed 3,013, 3,998, and 4,141 root searches,
+respectively, all at 64 visits. Prior and leaf routing matched combined
+guidance and both queues drained. The raw results and held-out audit are in
+`diagnostics/mini-policy-ablation/arena/` under the local pilot run.
+
+**Next one-factor test:** keep Gen1 and greedy setup fixed and compare
+value-only with combined guidance in normal play. Record completed root
+searches independently of prior requests and verify 64 visits per root in
+both arms. Check setup-family disjointness against the full checkpoint
+lineage before play. At the measured rates, 32 seat-swap pairs per arm would
+cost about 2.6 serial hours before warm-up and runtime margin. This is a
+development test of guidance, with no new training required.
