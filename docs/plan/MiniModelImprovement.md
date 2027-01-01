@@ -284,3 +284,26 @@ completed visit. It uses the same search budget and selection score within
 that group, then resumes ordinary search once each action has been visited.
 The audit checks the 64-visit histogram and legal versus visited setup actions
 before comparing paired full-game wins.
+
+### Opening coverage result (2027-01-01)
+
+| Gen1 setup search | Wins / 64 | Seat 1 | Seat 2 | Visited / legal setup actions | 64-visit searches | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 34 (53.13%) | 22/32 | 12/32 | 1,598/1,598 | 4,347 | 53.6 min |
+| First visit before revisit | 34 (53.13%) | 22/32 | 12/32 | 1,598/1,598 | 4,348 | 53.8 min |
+
+The winner was the same in every matched game. Both arms covered all legal
+setup placements by visit 64: 1,408 settlement and 190 road actions per arm.
+First-visit ordering did not improve coverage or win rate at this budget.
+Keep default Gen1 search and do not generate training labels with this change.
+
+The audit matched the model and benchmark binaries, confirmed that all 32
+board families were disjoint from the frozen Gen0/Gen1 training lineage,
+validation, and prior development schedules, and verified all 128 games.
+There were no draws, timeouts, fallbacks, or queue failures. The schedule,
+per-game coverage, and paired audit are in `diagnostics/mini-opening-coverage/`.
+
+Gen1's 34/64 is a development result; it does not clear the confirmatory Mini
+gate. The next one-factor development test can vary the full-game visit cap
+(64 vs. 128) with Gen1 and combined guidance fixed. Measure win rate and time
+on fresh pairs before spending compute to generate higher-budget teacher data.
