@@ -244,3 +244,33 @@ lineage, validation, or previous development arena inputs. Benchmark JSON now
 reports `searchesByNewVisits`, a histogram of the new visits completed per
 search. Forced moves that bypass search are not counted. These two arms
 disable tree reuse, so 64 new visits means 64 total visits at every root.
+
+### Gen1 guidance follow-up (2027-01-01)
+
+Both arms played greedy on the same 32 fresh seat-swapped Mini boards, using
+greedy setup and the frozen Gen1 checkpoint for normal play. The audit verified
+the benchmark binaries and model digest, and checked that the board families
+were disjoint from the Gen0/Gen1 training lineage, frozen validation, and the
+listed prior development arenas.
+
+| Guidance | Wins / 64 | Seat 1 | Seat 2 | Searches at 64 visits | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Combined | 31 (48.44%) | 20/32 | 11/32 | 4,425 | 54.3 min |
+| Value-only | 30 (46.88%) | 18/32 | 12/32 | 3,884 | 46.0 min |
+
+Value-only was **1.56 percentage points behind** combined (descriptive paired
+95% interval: **−15.63 to +12.50**). It finished 15.3% faster on this schedule
+and performed fewer searches. This is a fixed-visit result; it does not
+establish a strength difference or an equal-time advantage. Both queues
+drained without failures, routing matched the two configurations, and all
+128 games were valid with no draws, timeouts, or fallbacks. The allocation,
+preflight probe, and audit are in `diagnostics/mini-guidance-follow-up/`.
+
+Retain combined guidance as the Gen1 reference. The next strength experiment
+should change the teacher's search signal rather than repeat the unsuccessful
+policy reweighting. Start with a fixed-64 development ablation that gives each
+legal setup action an initial visit before normal PUCT. Keep the checkpoint,
+normal-play guidance, and greedy opponent fixed; record setup action coverage
+and paired full-game wins. Use the changed search to generate training labels
+only if it gives a useful competitive signal. The two-player Mini gate remains
+closed.
