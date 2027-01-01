@@ -32,6 +32,7 @@ internal enum AiKind
     NnOnePlyMainGame,
     ServerMcts,
     ServerMctsNn,
+    NnOnePlyCoverSetup,
 }
 
 /// <summary>
@@ -137,6 +138,8 @@ internal sealed class PhaseSwitchingPlayer : IBenchmarkPlayer, INnStatsProvider,
         + ((_mainGame as IBenchmarkSearchStats)?.SearchVisits ?? 0);
     public IReadOnlyDictionary<int, int> SearchesByNewVisits =>
         BenchmarkRunner.CountSearchesByNewVisits(new[] { _placement, _mainGame }.OfType<IBenchmarkSearchStats>());
+    public IReadOnlyList<SetupSearchCoverage> SetupCoverage =>
+        (_placement as IBenchmarkSearchStats)?.SetupCoverage ?? [];
 
     public CatanState? Act(CatanState state, CatanGameRandom rng) => IsInitialPlacement(state.Stage)
         ? _placement.Act(state, rng)
@@ -247,6 +250,9 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmar
 {
     private readonly Kjarni.MCTS.AI.MonteCarloTreeSearch _mcts;
     private readonly bool _reuseTree;
+    private readonly bool _coverSetupActions;
+    private readonly List<SetupSearchCoverage> _setupCoverage = new();
+    public IReadOnlyList<SetupSearchCoverage> SetupCoverage => _setupCoverage;
     private Kjarni.MCTS.Types.MCTSState? _mctsRoot;
     public int EvaluationFailures { get; private set; }
     public long SearchVisits { get; private set; }
@@ -275,10 +281,11 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmar
     int INnStatsProvider.TotalNnRequests => TotalPriorNodesRequested;
     int INnStatsProvider.TotalNnStatesEvaluated => TotalPriorInferencesRequested;
 
-    public MctsPlayer(MCTSConfig config, Random searchRandom, bool reuseTree = true)
+    public MctsPlayer(MCTSConfig config, Random searchRandom, bool reuseTree = true, bool coverSetupActions = false)
     {
         _mcts = new Kjarni.MCTS.AI.MonteCarloTreeSearch(config, searchRandom);
         _reuseTree = reuseTree;
+        _coverSetupActions = coverSetupActions;
     }
 
     public CatanState? Act(CatanState state, CatanGameRandom rng)
@@ -300,7 +307,11 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmar
         if (!_reuseTree || _mctsRoot is null)
             _mctsRoot = new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
         var previousVisits = _mctsRoot.Rollouts;
-        _mcts.RunSimulation(_mctsRoot);
+        var isSetup = PhaseSwitchingPlayer.IsInitialPlacement(state.Stage);
+        _mcts.RunSimulation(_mctsRoot, CancellationToken.None, isSetup && _coverSetupActions);
+        if (isSetup)
+            _setupCoverage.Add(new SetupSearchCoverage(actions.Length,
+                _mctsRoot.ActionStats.Count(action => action.CompletedVisits > 0)));
         var newVisits = _mctsRoot.Rollouts - previousVisits;
         SearchVisits += newVisits;
         _searchesByNewVisits[newVisits] = _searchesByNewVisits.GetValueOrDefault(newVisits) + 1;
@@ -398,6 +409,7 @@ internal record BenchmarkGameResult
     public int Decisions { get; init; }
     public long SearchVisits { get; init; }
     public Dictionary<int, int>? SearchesByNewVisits { get; init; }
+    public SetupSearchCoverage[]? SetupCoverage { get; init; }
     public GameAllocation? Allocation { get; init; }
     public GameOutcome? Outcome { get; init; }
     public string? SetupFamily { get; init; }
@@ -733,7 +745,7 @@ internal class BenchmarkRunner
                     var (outcome, setupFamily, winnerSeat, turns, nnRequests, nnStatesEvaluated,
                         priorNodesRequested, priorActionsApplied, priorActionsRequested,
                         priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth,
-                        searchVisits, searchesByNewVisits, decisions) =
+                        searchVisits, searchesByNewVisits, setupCoverage, decisions) =
                         RunSingleGame(config, rng, seatAssignment, seatNnUrls, seatModelIds);
                     gameStopwatch.Stop();
                     if (_options.SeatSchedule is not null && outcome.Kind is GameOutcome.Timeout or GameOutcome.Invalid)
@@ -749,6 +761,7 @@ internal class BenchmarkRunner
                         SetupFamily = setupFamily,
                         SearchVisits = searchVisits,
                         SearchesByNewVisits = searchesByNewVisits,
+                        SetupCoverage = setupCoverage,
                         Decisions = decisions,
                         GameNumber = gameIndex + 1,
                         Seed = gameSeed,
@@ -928,7 +941,7 @@ internal class BenchmarkRunner
     private IBenchmarkPlayer CreatePlayer(AiKind kind, string nnUrl, string? modelId, Random searchRandom, int seats)
     {
         var nnClient = _nnClients.GetValueOrDefault(nnUrl);
-        MctsPlayer OnePly() => new(
+        MctsPlayer OnePly(bool coverSetupActions = false) => new(
             new MCTSConfig(
                 searchTime.NewMilliSeconds(_options.SearchTimeMs),
                 _options.MaxSimulations,
@@ -946,7 +959,8 @@ internal class BenchmarkRunner
                 0.0,
                  null),
              searchRandom,
-             reuseTree: false);
+              reuseTree: false,
+              coverSetupActions: coverSetupActions);
 
         return kind switch
         {
@@ -979,6 +993,7 @@ internal class BenchmarkRunner
             AiKind.NnValueMainGame => new PhaseSwitchingPlayer(
                 new GreedyPlayer(), new NnValuePlayer(nnClient!)),
             AiKind.NnOnePly => OnePly(),
+            AiKind.NnOnePlyCoverSetup => OnePly(coverSetupActions: true),
             AiKind.NnOnePlyPlacement => new PhaseSwitchingPlayer(
                 OnePly(), new GreedyPlayer()),
             AiKind.NnOnePlyMainGame => new PhaseSwitchingPlayer(
@@ -1005,7 +1020,7 @@ internal class BenchmarkRunner
     private static bool UsesNn(AiKind[] players) =>
         players.Any(ai => ai is AiKind.Nn or AiKind.NnPlacement or AiKind.NnMainGame
             or AiKind.NnValue or AiKind.NnValuePlacement or AiKind.NnValueMainGame
-             or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame);
+             or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame or AiKind.NnOnePlyCoverSetup);
 
     internal static string?[] ResolveServerModelIds(BenchmarkOptions options)
     {
@@ -1062,7 +1077,7 @@ internal class BenchmarkRunner
         int NnRequests, int NnStatesEvaluated, int PriorNodesRequested, int PriorActionsApplied,
         int PriorActionsRequested, int PriorInferencesRequested, Dictionary<int, int>? PriorActionsPerDepth,
         Dictionary<int, int>? PriorInferencesPerDepth, long SearchVisits,
-        Dictionary<int, int> SearchesByNewVisits, int Decisions) RunSingleGame(
+        Dictionary<int, int> SearchesByNewVisits, SetupSearchCoverage[] SetupCoverage, int Decisions) RunSingleGame(
         GameConfig config, CatanGameRandom rng, AiKind[] seatAssignment, string[] seatNnUrls, string?[] modelIds)
     {
         var playerCount = seatAssignment.Length;
@@ -1164,10 +1179,11 @@ internal class BenchmarkRunner
         var outcome = GameOutcome.AfterPlay(state, reachedLimit);
         var searchVisits = players.OfType<IBenchmarkSearchStats>().Sum(player => player.SearchVisits);
         var searchesByNewVisits = CountSearchesByNewVisits(players.OfType<IBenchmarkSearchStats>());
+        var setupCoverage = players.OfType<IBenchmarkSearchStats>().SelectMany(player => player.SetupCoverage).ToArray();
         return (outcome, setupFamily, state.WinnerPlayer, state.TurnNumber, nnRequests, nnStatesEvaluated,
             priorNodesRequested, priorActionsApplied, priorActionsRequested,
             priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth,
-            searchVisits, searchesByNewVisits, totalActions);
+            searchVisits, searchesByNewVisits, setupCoverage, totalActions);
     }
 
     internal static Dictionary<int, int> CountSearchesByNewVisits(IEnumerable<IBenchmarkSearchStats> players)
@@ -1369,6 +1385,7 @@ internal class BenchmarkRunner
                 outcome = g.Outcome,
                 searchVisits = g.SearchVisits,
                 searchesByNewVisits = g.SearchesByNewVisits,
+                setupCoverage = g.SetupCoverage,
                 decisions = g.Decisions,
                 setupFamily = g.SetupFamily,
                 seatAssignment = g.SeatAssignment.Select(AiKindNames.Format).ToArray(),

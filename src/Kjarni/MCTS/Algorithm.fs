@@ -123,17 +123,24 @@ let rec private recSelectWithRootPriors
     (explorationConstant: float)
     (root: MCTSState)
     (rootPriors: float array option)
+    (coverRootActions: bool)
     (s: MCTSState, path: SelectionPath) =
     if Array.isEmpty s.Actions then
         Exhausted(path, terminalOutcome s.State)
     else
         let unresolved = s.Actions |> Array.exists (function Terminal _ -> false | _ -> true)
+        let isEligible action = match action with Terminal _ -> not unresolved | _ -> true
+        let needsFirstVisit i = s.ActionStats.[i].CompletedVisits = 0
+        let requireFirstVisit =
+            coverRootActions && Object.ReferenceEquals(s, root)
+            && (s.Actions |> Array.mapi (fun i action -> isEligible action && needsFirstVisit i)
+                          |> Array.exists id)
         let available =
             s.Actions
             |> Array.indexed
             |> Array.filter (fun (i, action) ->
-                s.ActionStats.[i].PendingVisits = 0 &&
-                (match action with Terminal _ -> not unresolved | _ -> true))
+                s.ActionStats.[i].PendingVisits = 0 && isEligible action
+                && (not requireFirstVisit || needsFirstVisit i))
         if Array.isEmpty available then
             Blocked
         else
@@ -152,7 +159,7 @@ let rec private recSelectWithRootPriors
             | Unexplored _ -> Candidate(path, fst selectedAction)
             | DeterministicAction ds ->
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
-                recSelectWithRootPriors rng explorationConstant root rootPriors
+                recSelectWithRootPriors rng explorationConstant root rootPriors coverRootActions
                     (ds, { States = ds :: path.States; Edges = edge :: path.Edges })
             | StochasticAction so ->
                 let i = sampleStochasticAction rng (Array.map (fun o -> o.ProbabilityWeight) so)
@@ -161,7 +168,7 @@ let rec private recSelectWithRootPriors
                 let nextPath = { States = state :: path.States; Edges = edge :: path.Edges }
                 if state.Rollouts = 0 // Unexplored outcome, return state
                 then StochasticCandidate(nextPath, i)
-                else recSelectWithRootPriors rng explorationConstant root rootPriors (state, nextPath)
+                else recSelectWithRootPriors rng explorationConstant root rootPriors coverRootActions (state, nextPath)
             | Terminal outcome ->
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
                 Exhausted({ path with Edges = edge :: path.Edges }, outcome)
@@ -169,11 +176,11 @@ let rec private recSelectWithRootPriors
                 let edge = { Parent = s; ActionIndex = fst selectedAction }
                 Horizon({ path with Edges = edge :: path.Edges }, hs)
 
-let private selectWithRootPriors rng (explorationConstant: float) root rootPriors =
-    recSelectWithRootPriors rng explorationConstant root rootPriors
+let private selectWithRootPriors rng (explorationConstant: float) root rootPriors coverRootActions =
+    recSelectWithRootPriors rng explorationConstant root rootPriors coverRootActions
         (root, { States = [root]; Edges = [] })
 
-let select explorationConstant root = selectWithRootPriors Random.Shared explorationConstant root None
+let select explorationConstant root = selectWithRootPriors Random.Shared explorationConstant root None false
 
 let private expandWithRandom rng (leafBoundary: (ICoreState -> bool) option) (s: MCTSState, i) =
     match s.Actions.[i] with
@@ -605,7 +612,7 @@ let propagateTerminals (visitedStates: MCTSState list) =
 
     propagate visitedStates
 
-let internal searchWithRandom rng (cancellation: CancellationToken) (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil: Int64 option, maxRolloutDepth: int, explorationConstant: float, actionRolloutLimit: int, priorClient: IPriorClient option, leafEvaluator: ILeafEvaluator option, leafBoundary: (ICoreState -> bool) option, maxTreeDepth: int, maxPendingEvaluations: int, leafEvaluationTimeoutMs: int, drainTimeoutMs: int, rootDirichletAlpha: float, rootDirichletEpsilon: float, explorationRandom: Random option) =
+let internal searchWithRandom rng (cancellation: CancellationToken) coverRootActions (root: MCTSState, maxSimulationCount, timer: Stopwatch, evaluateUntil: Int64 option, maxRolloutDepth: int, explorationConstant: float, actionRolloutLimit: int, priorClient: IPriorClient option, leafEvaluator: ILeafEvaluator option, leafBoundary: (ICoreState -> bool) option, maxTreeDepth: int, maxPendingEvaluations: int, leafEvaluationTimeoutMs: int, drainTimeoutMs: int, rootDirichletAlpha: float, rootDirichletEpsilon: float, explorationRandom: Random option) =
     let simulate depth (node: MCTSState) = simulateDistribution rng depth node.State 0
     // Normalise the option to guard against C# passing Some(null).
     let priorClient =
@@ -963,7 +970,7 @@ let internal searchWithRandom rng (cancellation: CancellationToken) (root: MCTSS
             let pendingCount = pendingEvaluations.Count + pendingPriorEvaluations.Count
             if pendingCount >= max 1 maxPendingEvaluations
                || pendingCount >= maxSimulationCount - root.Rollouts then Blocked
-            else selectWithRootPriors rng explorationConstant root rootSelectionPriors
+            else selectWithRootPriors rng explorationConstant root rootSelectionPriors coverRootActions
         match selection with
         | Blocked ->
             collectPriors ()
@@ -1226,4 +1233,4 @@ let internal searchWithRandom rng (cancellation: CancellationToken) (root: MCTSS
 
     (extractBestPath root |> List.toArray, priorStats, leafStats)
 
-let search args = searchWithRandom Random.Shared CancellationToken.None args
+let search args = searchWithRandom Random.Shared CancellationToken.None false args

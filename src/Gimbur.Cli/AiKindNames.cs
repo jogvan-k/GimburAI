@@ -12,6 +12,7 @@ internal static class AiKindNames
         AiKind.NnOnePly => "nn-one-ply",
         AiKind.NnOnePlyPlacement => "nn-one-ply-placement",
         AiKind.NnOnePlyMainGame => "nn-one-ply-main-game",
+        AiKind.NnOnePlyCoverSetup => "nn-one-ply-cover-setup",
         AiKind.ServerMcts => "server-mcts",
         AiKind.ServerMctsNn => "server-mcts-nn",
         _ => kind.ToString().ToLowerInvariant(),

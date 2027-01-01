@@ -274,3 +274,13 @@ normal-play guidance, and greedy opponent fixed; record setup action coverage
 and paired full-game wins. Use the changed search to generate training labels
 only if it gives a useful competitive signal. The two-player Mini gate remains
 closed.
+
+### Opening coverage development allocation
+
+Compare `nn-one-ply` and `nn-one-ply-cover-setup` against greedy on the same
+32 fresh Mini board pairs, with Gen1 and combined guidance throughout.
+During setup only, the candidate prioritizes eligible root actions without a
+completed visit. It uses the same search budget and selection score within
+that group, then resumes ordinary search once each action has been visited.
+The audit checks the 64-visit histogram and legal versus visited setup actions
+before comparing paired full-game wins.

@@ -595,6 +595,29 @@ type ComputePriorPolicyTests() =
 type PriorSearchIntegrationTests() =
 
     [<Test>]
+    member _.RootCoverageVisitsEveryActionWithinTheOriginalBudget() =
+        let rootNode =
+            node_builder(p1, 0, 0, 0)
+                .addChildren([
+                    node_builder(p2, 1, 0, 10, node_builder(p1, 2, 0, 20))
+                    node_builder(p2, 1, 0, 11, node_builder(p1, 2, 0, 21))
+                    node_builder(p2, 1, 0, 12, node_builder(p1, 2, 0, 22))
+                ])
+                .build()
+        let root = MCTSState(rootNode :> ICoreState)
+        root.Priors <- Some [| 1.; 0.; 0. |]
+        let mcts = MonteCarloTreeSearch(
+            { MCTSConfig.Default with
+                SearchTime = Seconds 5
+                MaxSimulations = 3
+                MaxTreeDepth = 1 })
+
+        mcts.RunSimulation(root, CancellationToken.None, true) |> ignore
+
+        root.Rollouts |> should equal 3
+        root.ActionStats |> Array.map _.CompletedVisits |> should equal [| 1; 1; 1 |]
+
+    [<Test>]
     member _.SearchWithPriorClient_RequestsAreFired() =
         // Tree must be deep enough that expanded children have their own actions
         // (requestPrior skips terminal nodes with no actions).

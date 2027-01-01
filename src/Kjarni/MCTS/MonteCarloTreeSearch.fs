@@ -17,20 +17,24 @@ type MonteCarloTreeSearch(config: MCTSConfig, searchRandom: System.Random) =
         this.RunSimulation(root, CancellationToken.None)
 
     member this.RunSimulation (root: MCTSState, cancellation: CancellationToken) =
+        this.RunSimulation(root, cancellation, false)
+
+    /// Optionally complete a first visit on each unresolved root action before revisiting one.
+    member this.RunSimulation (root: MCTSState, cancellation: CancellationToken, coverRootActions: bool) =
         if Interlocked.CompareExchange(&_running, 1, 0) <> 0 then
             invalidOp "This search instance is already running."
         try
             if not (root.TryBeginSearch()) then
                 invalidOp "This search root is already in use."
-            try this.RunOwnedSimulation(root, cancellation)
+            try this.RunOwnedSimulation(root, cancellation, coverRootActions)
             finally root.EndSearch()
         finally Volatile.Write(&_running, 0)
 
-    member private _.RunOwnedSimulation (root: MCTSState, cancellation: CancellationToken) =
+    member private _.RunOwnedSimulation (root: MCTSState, cancellation: CancellationToken, coverRootActions: bool) =
         let timer = Stopwatch.StartNew()
 
         let (result, priorStats, leafStats) =
-            searchWithRandom searchRandom cancellation (
+            searchWithRandom searchRandom cancellation coverRootActions (
                 root,
                 config.MaxSimulations,
                 timer,
