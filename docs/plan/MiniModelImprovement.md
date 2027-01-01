@@ -307,3 +307,22 @@ Gen1's 34/64 is a development result; it does not clear the confirmatory Mini
 gate. The next one-factor development test can vary the full-game visit cap
 (64 vs. 128) with Gen1 and combined guidance fixed. Measure win rate and time
 on fresh pairs before spending compute to generate higher-budget teacher data.
+
+### Visit-budget development allocation
+
+The paired screen uses 32 fresh Mini boards per arm. The focal player is frozen
+Gen1 with combined guidance throughout, against the same greedy opponent on
+both seats. The only change is the visit cap (64 or 128); both arms use the
+same 10-second decision ceiling and disable tree reuse. Preflight checks both
+checkpoint generations, frozen validation, and prior development boards for
+setup-family overlap. Audit per-search visit histograms, failures, per-seat
+wins, paired win differences, and wall time before interpreting the result.
+
+If the 128-visit arm shows a useful paired gain without inference failures,
+qualify a small matched teacher-data pilot at 64 and 128 visits on identical
+training setup seeds, time the two workloads, and test the resulting models
+at the same inference budget. More search at play time is not evidence that
+the weights improved. If the screen is inconclusive, retain 64 visits and
+the frozen checkpoint; do not generate a full new self-play batch from it.
+Any finalist must face a separate, predeclared confirmation on fresh two-player
+Mini boards. Do not combine these development games with that allocation.
