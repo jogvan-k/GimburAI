@@ -135,6 +135,8 @@ internal sealed class PhaseSwitchingPlayer : IBenchmarkPlayer, INnStatsProvider,
         + ((_mainGame as IBenchmarkSearchStats)?.EvaluationFailures ?? 0);
     public long SearchVisits => ((_placement as IBenchmarkSearchStats)?.SearchVisits ?? 0)
         + ((_mainGame as IBenchmarkSearchStats)?.SearchVisits ?? 0);
+    public IReadOnlyDictionary<int, int> SearchesByNewVisits =>
+        BenchmarkRunner.CountSearchesByNewVisits(new[] { _placement, _mainGame }.OfType<IBenchmarkSearchStats>());
 
     public CatanState? Act(CatanState state, CatanGameRandom rng) => IsInitialPlacement(state.Stage)
         ? _placement.Act(state, rng)
@@ -248,6 +250,8 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmar
     private Kjarni.MCTS.Types.MCTSState? _mctsRoot;
     public int EvaluationFailures { get; private set; }
     public long SearchVisits { get; private set; }
+    private readonly Dictionary<int, int> _searchesByNewVisits = new();
+    public IReadOnlyDictionary<int, int> SearchesByNewVisits => _searchesByNewVisits;
 
     /// <summary>Total nodes for which a prior was requested across all MCTS decisions in this game.</summary>
     public int TotalPriorNodesRequested { get; private set; }
@@ -297,7 +301,9 @@ internal sealed class MctsPlayer : IBenchmarkPlayer, INnStatsProvider, IBenchmar
             _mctsRoot = new Kjarni.MCTS.Types.MCTSState((ICoreState)state);
         var previousVisits = _mctsRoot.Rollouts;
         _mcts.RunSimulation(_mctsRoot);
-        SearchVisits += _mctsRoot.Rollouts - previousVisits;
+        var newVisits = _mctsRoot.Rollouts - previousVisits;
+        SearchVisits += newVisits;
+        _searchesByNewVisits[newVisits] = _searchesByNewVisits.GetValueOrDefault(newVisits) + 1;
         var bestPath = extractBestPath(_mctsRoot);
 
         // Accumulate prior stats from this decision.
@@ -391,6 +397,7 @@ internal record BenchmarkGameResult
 {
     public int Decisions { get; init; }
     public long SearchVisits { get; init; }
+    public Dictionary<int, int>? SearchesByNewVisits { get; init; }
     public GameAllocation? Allocation { get; init; }
     public GameOutcome? Outcome { get; init; }
     public string? SetupFamily { get; init; }
@@ -726,7 +733,8 @@ internal class BenchmarkRunner
                     var (outcome, setupFamily, winnerSeat, turns, nnRequests, nnStatesEvaluated,
                         priorNodesRequested, priorActionsApplied, priorActionsRequested,
                         priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth,
-                        searchVisits, decisions) = RunSingleGame(config, rng, seatAssignment, seatNnUrls, seatModelIds);
+                        searchVisits, searchesByNewVisits, decisions) =
+                        RunSingleGame(config, rng, seatAssignment, seatNnUrls, seatModelIds);
                     gameStopwatch.Stop();
                     if (_options.SeatSchedule is not null && outcome.Kind is GameOutcome.Timeout or GameOutcome.Invalid)
                         throw new InvalidOperationException($"Scheduled game ended in {outcome.Kind}.");
@@ -740,6 +748,7 @@ internal class BenchmarkRunner
                         Outcome = outcome,
                         SetupFamily = setupFamily,
                         SearchVisits = searchVisits,
+                        SearchesByNewVisits = searchesByNewVisits,
                         Decisions = decisions,
                         GameNumber = gameIndex + 1,
                         Seed = gameSeed,
@@ -1052,7 +1061,8 @@ internal class BenchmarkRunner
     private (GameOutcome Outcome, string SetupFamily, int WinnerSeat, int Turns,
         int NnRequests, int NnStatesEvaluated, int PriorNodesRequested, int PriorActionsApplied,
         int PriorActionsRequested, int PriorInferencesRequested, Dictionary<int, int>? PriorActionsPerDepth,
-        Dictionary<int, int>? PriorInferencesPerDepth, long SearchVisits, int Decisions) RunSingleGame(
+        Dictionary<int, int>? PriorInferencesPerDepth, long SearchVisits,
+        Dictionary<int, int> SearchesByNewVisits, int Decisions) RunSingleGame(
         GameConfig config, CatanGameRandom rng, AiKind[] seatAssignment, string[] seatNnUrls, string?[] modelIds)
     {
         var playerCount = seatAssignment.Length;
@@ -1153,9 +1163,22 @@ internal class BenchmarkRunner
 
         var outcome = GameOutcome.AfterPlay(state, reachedLimit);
         var searchVisits = players.OfType<IBenchmarkSearchStats>().Sum(player => player.SearchVisits);
+        var searchesByNewVisits = CountSearchesByNewVisits(players.OfType<IBenchmarkSearchStats>());
         return (outcome, setupFamily, state.WinnerPlayer, state.TurnNumber, nnRequests, nnStatesEvaluated,
             priorNodesRequested, priorActionsApplied, priorActionsRequested,
-            priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth, searchVisits, totalActions);
+            priorInferencesRequested, priorActionsPerDepth, priorInferencesPerDepth,
+            searchVisits, searchesByNewVisits, totalActions);
+    }
+
+    internal static Dictionary<int, int> CountSearchesByNewVisits(IEnumerable<IBenchmarkSearchStats> players)
+    {
+        var counts = new Dictionary<int, int>();
+        foreach (var player in players)
+        {
+            foreach (var (visits, count) in player.SearchesByNewVisits)
+                counts[visits] = counts.GetValueOrDefault(visits) + count;
+        }
+        return counts;
     }
 
     private static void AddDepthCounts(
@@ -1345,6 +1368,7 @@ internal class BenchmarkRunner
                 allocation = g.Allocation,
                 outcome = g.Outcome,
                 searchVisits = g.SearchVisits,
+                searchesByNewVisits = g.SearchesByNewVisits,
                 decisions = g.Decisions,
                 setupFamily = g.SetupFamily,
                 seatAssignment = g.SeatAssignment.Select(AiKindNames.Format).ToArray(),

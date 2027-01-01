@@ -27,6 +27,8 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IBen
     public int TotalNnRequests { get; private set; }
     public int EvaluationFailures { get; private set; }
     public long SearchVisits { get; private set; }
+    private readonly Dictionary<int, int> _searchesByNewVisits = new();
+    public IReadOnlyDictionary<int, int> SearchesByNewVisits => _searchesByNewVisits;
     public int TotalNnStatesEvaluated { get; private set; }
     public int TotalPriorNodesRequested { get; private set; }
     public int TotalPriorActionsApplied { get; private set; }
@@ -124,6 +126,8 @@ internal sealed class ServerPlayer : IBenchmarkPlayer, IPriorStatsProvider, IBen
         TotalNnRequests += result.PriorNodesRequested + result.LeafEvaluationBatches;
         EvaluationFailures += result.EvaluationFailures;
         SearchVisits += result.TotalSimulations;
+        _searchesByNewVisits[result.TotalSimulations] =
+            _searchesByNewVisits.GetValueOrDefault(result.TotalSimulations) + 1;
         TotalNnStatesEvaluated += result.PriorInferencesRequested + result.LeafEvaluationStates;
         TotalPriorNodesRequested += result.PriorNodesRequested;
         TotalPriorActionsApplied += result.PriorActionsApplied;

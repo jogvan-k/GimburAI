@@ -237,3 +237,10 @@ both arms. Check setup-family disjointness against the full checkpoint
 lineage before play. At the measured rates, 32 seat-swap pairs per arm would
 cost about 2.6 serial hours before warm-up and runtime margin. This is a
 development test of guidance, with no new training required.
+
+The follow-up allocates 32 board pairs per arm. It probes canonical setup
+families before neural play and excludes any family in the frozen Gen0/Gen1
+lineage, validation, or previous development arena inputs. Benchmark JSON now
+reports `searchesByNewVisits`, a histogram of the new visits completed per
+search. Forced moves that bypass search are not counted. These two arms
+disable tree reuse, so 64 new visits means 64 total visits at every root.
