@@ -551,3 +551,32 @@ three arms. Audit canonical setup-family disjointness, model and binary
 digests, per-seat and paired wins, inference queues, achieved visits, and
 runtime. This tests whether a difference in validation calibration translates
 to full-game play without generating any new labels.
+
+#### Value-target result (2027-01-02)
+
+| Checkpoint | Wins / 64 | Seat 1 | Seat 2 | Searches at 64 | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen Gen1 | 23 (35.94%) | 15/32 | 8/32 | 4,349 | 54.2 min |
+| Blended-value fit | 28 (43.75%) | 19/32 | 9/32 | 3,243 | 40.7 min |
+| Terminal-only fit | 12 (18.75%) | 5/32 | 7/32 | 5,303 | 64.2 min |
+
+Blended minus Gen1 was **+7.81 pp** (95% board-paired interval **−4.69 to
++18.75**). Terminal-only minus blended was **−25.00 pp** (**−39.06 to
+−10.94**); terminal-only minus Gen1 was **−17.19 pp** (**−28.13 to −4.69**).
+All 192 games were valid at exactly 64 visits per search, with both inference
+queues drained and no reported failures. The audit matched rules, checksums,
+and all 32 held-out families against the frozen lineages, validation and past
+development. Keep blended value targets and frozen Gen1 as the reference.
+
+#### Blended-value replication allocation
+
+Repeat just the blended fit and frozen Gen1 against greedy on **64 new
+seat-swapped pairs per arm**, with the same frozen checkpoints, search and
+64-visit budget. Freeze this schedule before play and preflight against the
+training lineages, validation and all earlier development boards, including
+the value-target screen. Compare raw wins, per-seat results, whole-board
+bootstrap intervals and runtime. Nominate the blended fit for a separately
+sized confirmation only if it wins strictly more than half its games, shows
+a positive paired lower bound against Gen1, and neither seat falls by more
+than five percentage points versus Gen1. Keep replication results separate
+from the earlier screen and from confirmatory evidence.
