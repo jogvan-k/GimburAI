@@ -457,3 +457,25 @@ The candidate checkpoint digests begin `637f56b2de44` (self-play) and
 board families, disjoint from the training lineage and frozen validation.
 The lower validation loss favors self-play; only the held-out games can
 show whether either checkpoint improves play against greedy.
+
+#### Arena at the compute cutoff (2027-01-02)
+
+The serial job stopped at the authorized 08:31:11 UTC cutoff. The frozen
+Gen1 reference completed its 16 seat-swapped pairs against greedy: **13/32
+wins (40.6%)**, with **9/16** from seat 1 and **4/16** from seat 2. All 32
+games were valid and all 1,436 searches used exactly 64 new visits. Both
+queues drained without errors. The arm took 17.7 minutes. The board-bootstrap
+one-sided 95% lower bound for its gain over 50% was −21.9 percentage points.
+
+The self-play checkpoint recorded 31/32 games, comprising 15 complete pairs
+and one game of the last pair. It won 9 of those 31 recorded games (6/16 from
+seat 1 and 3/15 from seat 2). The saved records show 2,933 searches at exactly
+64 new visits, with 39.4 minutes of recorded game time and no recorded failed
+attempts. The final result and inference-queue snapshots were never written.
+The greedy-opponent checkpoint's arena arm had not started. These partial
+records are preserved in `diagnostics/mini-opponent-source-recovery/arena/`
+alongside `cutoff-audit.json`; no between-checkpoint paired estimate is reported.
+
+The pilot produced two verified checkpoints but did not complete the
+opponent-source comparison. Retain frozen Gen1 as the reference. The
+confirmatory Mini win-rate gate remains unmet, and Phase 1 remains unallocated.
