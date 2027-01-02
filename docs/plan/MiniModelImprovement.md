@@ -520,3 +520,34 @@ exact visits, failures, runtime and whole-board paired wins. Check setup
 families against frozen validation, the full checkpoint training lineages
 and all earlier development schedules. Treat any improvement as an indication
 for further Mini development, with confirmation on a separate allocation.
+
+#### Greedy-prior result (2027-01-02)
+
+| Gen1 policy source | Wins / 64 | Seat 1 | Seat 2 | Searches at 64 | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neural prior | 28 (43.75%) | 18/32 | 10/32 | 4,300 | 56.0 min |
+| Local greedy prior | 26 (40.63%) | 17/32 | 9/32 | 3,957 | 47.4 min |
+
+Greedy prior minus neural prior was **−3.13 percentage points** (95%
+board-paired interval **−14.06 to +7.81**). The local-prior arm took 15.4%
+less arena time but did not improve wins. Retain neural combined guidance;
+this result does not justify training a new teacher from the local prior.
+
+The audit verified all 32 families against the frozen training lineages,
+validation and earlier schedules. All 128 games were valid and both queues
+drained without errors. The candidate applied local priors with zero remote
+policy calls; both arms used Gen1 neural leaf values. The artifacts and paired
+audit are in `diagnostics/mini-greedy-prior/`.
+
+### Value-target checkpoint screen
+
+Test the existing wins-only [`blend` and `terminal-only` calibration fits](../pipeline.md#mini-value-target-calibration-2026-12-30)
+against frozen greedy and compare both with frozen Gen1. The two fits started
+from the same Gen1 checkpoint, used the same 40,500 training samples and
+9,816 validation samples, and differed only in the value target. Freeze the
+checkpoints selected by the calibration trainer. Use 32 fresh seat-swapped
+pairs and the same full-game neural combined guidance at 64 visits for all
+three arms. Audit canonical setup-family disjointness, model and binary
+digests, per-seat and paired wins, inference queues, achieved visits, and
+runtime. This tests whether a difference in validation calibration translates
+to full-game play without generating any new labels.
