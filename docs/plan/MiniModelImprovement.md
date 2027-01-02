@@ -399,3 +399,19 @@ requests in either queue, and zero rejects, expirations, failures, or leaf
 cancellations. Preserve the original counters and reuse the audited games.
 The recovery runner reports prior cleanup separately and retains the other
 queue and per-game gates, with the same allocations, models, and binaries.
+
+#### First matched seat audit (2027-01-02)
+
+The 10 Gen1-versus-greedy games with Gen1 in seat 1 matched the audited
+self-play games' setup seeds and canonical families. Gen1 won five. This
+was teacher-data generation, with exploration enabled. Seeded replay
+verified all 5,993 legal moves; the 3,094 greedy moves carried no search
+visits. Of the 2,899 Gen1 roots, 2,879 reached 64 total visits and 20 solved
+early, for 184,592 total visits and 157,895 new visits. Both queues drained
+with no failures, rejects, expirations, or leaf cancellations; 1,495 prior
+requests were cancelled during cleanup. No games were discarded.
+
+The mixed batch took 77.9 minutes versus 107.4 minutes for self-play on
+these seeds. Matching within each board's total-VP buckets leaves 1,346
+eligible seat-1 policy rows per arm before trainer sampling and symmetry
+expansion. Seat-2 generation is required before fitting either model.
