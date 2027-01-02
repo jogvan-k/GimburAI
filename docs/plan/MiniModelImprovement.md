@@ -383,3 +383,19 @@ arena families are disjoint from training, validation and past development
 allocations. Compare raw wins by seat and whole-board paired differences;
 use the screen to decide whether either recipe merits further development.
 The screen does not supply confirmatory games or authorize promotion.
+
+#### First self-play batch audit (2027-01-02)
+
+The first 10 self-play games were accepted in 107.4 minutes (6 wins from
+seat 1, 4 from seat 2). Seeded replay verified all 6,887 legal moves.
+Of the corresponding search roots, 6,838 reached 64 total visits and 49
+solved early. The roots contained 438,791 total visits, of which 216,741
+were newly searched. The games recorded no inference errors or fallbacks.
+
+The runner stopped after this batch because its audit treated every server
+queue cancellation as a failure. Search cleanup explicitly cancels unused
+prior requests. The server reported 3,706 such cancellations, zero pending
+requests in either queue, and zero rejects, expirations, failures, or leaf
+cancellations. Preserve the original counters and reuse the audited games.
+The recovery runner reports prior cleanup separately and retains the other
+queue and per-game gates, with the same allocations, models, and binaries.
