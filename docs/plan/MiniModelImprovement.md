@@ -442,3 +442,18 @@ pilot rows in self-play and 628 in the greedy-opponent arm, with a corresponding
 seven-row difference in the common replay counts. The final sample budgets
 match; the final replay composition is slightly different. Training started
 with the same 48 older replay games and the frozen 9,816-sample validation set.
+
+#### Matched fits complete (2027-01-02)
+
+| Replay source | Epoch 1 validation loss | Epoch 2 validation loss | Retained epoch | Fit time |
+| --- | ---: | ---: | ---: | ---: |
+| Self-play | 0.91613 | 0.95471 | 1 | 97.0 min |
+| Gen1 vs. greedy | 0.94529 | 0.92872 | 2 | 96.2 min |
+
+Both completion manifests verified, including identical training sample
+counts, fit settings, initialization and frozen validation membership.
+The candidate checkpoint digests begin `637f56b2de44` (self-play) and
+`e3f5e7b3498a` (Gen1 vs. greedy). The arena preflight selected 16 distinct
+board families, disjoint from the training lineage and frozen validation.
+The lower validation loss favors self-play; only the held-out games can
+show whether either checkpoint improves play against greedy.
