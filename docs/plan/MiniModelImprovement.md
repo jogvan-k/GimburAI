@@ -580,3 +580,29 @@ sized confirmation only if it wins strictly more than half its games, shows
 a positive paired lower bound against Gen1, and neither seat falls by more
 than five percentage points versus Gen1. Keep replication results separate
 from the earlier screen and from confirmatory evidence.
+
+#### Blended-value replication result (2027-01-02)
+
+| Checkpoint | Wins / 128 | Seat 1 | Seat 2 | Searches at 64 | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen Gen1 | 55 (42.97%) | 42/64 | 13/64 | 7,420 | 90.8 min |
+| Blended-value fit | 49 (38.28%) | 34/64 | 15/64 | 6,743 | 87.5 min |
+
+The paired change was **−4.69 pp** (95% board-paired bootstrap interval
+**−16.41 to +7.03**). Seat 1 fell by 12.50 pp and seat 2 gained 3.13 pp.
+The blend fit missed all three nomination criteria. Do not nominate it for
+confirmation; retain frozen Gen1. All 256 games were valid at exactly 64
+visits per search. The audit verified lineage and validation disjointness,
+identities, and drained inference queues without failures. The replication
+artifacts are in `diagnostics/mini-blend-replication/`.
+
+### Search-depth development screen
+
+With frozen Gen1, compare one-ply and two-ply neural search against frozen
+greedy on 32 new seat-swapped Mini pairs. Two-ply search can expand one
+additional game action before the neural value cutoff. Keep combined
+guidance, the 64-visit cap, the 10-second ceiling, and disabled tree reuse
+fixed. Verify actual visits and below-root prior activity in the two-ply
+arm. Audit game and inference failures, distinguish explicit prior cleanup
+from errors, and report seat-balanced wins, paired uncertainty, and cost.
+Use a fresh, separately sized allocation for any confirmatory test.

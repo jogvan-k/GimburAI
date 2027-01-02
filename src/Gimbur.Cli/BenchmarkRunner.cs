@@ -35,6 +35,7 @@ internal enum AiKind
     ServerMctsNn,
     NnOnePlyCoverSetup,
     NnOnePlyGreedyPrior,
+    NnTwoPly,
 }
 
 /// <summary>
@@ -949,7 +950,7 @@ internal class BenchmarkRunner
     private IBenchmarkPlayer CreatePlayer(AiKind kind, string nnUrl, string? modelId, Random searchRandom, int seats)
     {
         var nnClient = _nnClients.GetValueOrDefault(nnUrl);
-        MctsPlayer OnePly(bool coverSetupActions = false, bool greedyPrior = false) => new(
+        MctsPlayer NeuralSearch(int maxTreeDepth = 1, bool coverSetupActions = false, bool greedyPrior = false) => new(
             new MCTSConfig(
                 searchTime.NewMilliSeconds(_options.SearchTimeMs),
                 _options.MaxSimulations,
@@ -963,7 +964,7 @@ internal class BenchmarkRunner
                         : FSharpOption<IPriorClient>.Some(PriorClientPool.Get(nnUrl, includeValues: false)),
                 _options.Guidance == SearchGuidance.PriorOnly ? null : CatanStateLeafEvaluatorPool.Get(nnUrl),
                 null,
-                1,
+                maxTreeDepth,
                 32,
                 500,
                 1000,
@@ -1004,13 +1005,14 @@ internal class BenchmarkRunner
                 new NnValuePlayer(nnClient!), new GreedyPlayer()),
             AiKind.NnValueMainGame => new PhaseSwitchingPlayer(
                 new GreedyPlayer(), new NnValuePlayer(nnClient!)),
-            AiKind.NnOnePly => OnePly(),
-            AiKind.NnOnePlyGreedyPrior => OnePly(greedyPrior: true),
-            AiKind.NnOnePlyCoverSetup => OnePly(coverSetupActions: true),
+            AiKind.NnOnePly => NeuralSearch(),
+            AiKind.NnTwoPly => NeuralSearch(maxTreeDepth: 2),
+            AiKind.NnOnePlyGreedyPrior => NeuralSearch(greedyPrior: true),
+            AiKind.NnOnePlyCoverSetup => NeuralSearch(coverSetupActions: true),
             AiKind.NnOnePlyPlacement => new PhaseSwitchingPlayer(
-                OnePly(), new GreedyPlayer()),
+                NeuralSearch(), new GreedyPlayer()),
             AiKind.NnOnePlyMainGame => new PhaseSwitchingPlayer(
-                new GreedyPlayer(), OnePly()),
+                new GreedyPlayer(), NeuralSearch()),
             AiKind.ServerMcts or AiKind.ServerMctsNn => new ServerPlayer(
                 _options.ServerUrl, kind == AiKind.ServerMcts ? "mcts-ai" : "mcts-nn-ai",
                 string.IsNullOrEmpty(_options.MapConfig) ? "standard" : _options.MapConfig,
@@ -1034,7 +1036,7 @@ internal class BenchmarkRunner
         players.Any(ai => ai is AiKind.Nn or AiKind.NnPlacement or AiKind.NnMainGame
             or AiKind.NnValue or AiKind.NnValuePlacement or AiKind.NnValueMainGame
              or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame
-             or AiKind.NnOnePlyCoverSetup or AiKind.NnOnePlyGreedyPrior);
+             or AiKind.NnOnePlyCoverSetup or AiKind.NnOnePlyGreedyPrior or AiKind.NnTwoPly);
 
     internal static string?[] ResolveServerModelIds(BenchmarkOptions options)
     {
