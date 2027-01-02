@@ -489,3 +489,34 @@ all 32 self-play checkpoint games again to obtain a complete inference
 audit, then run the 32 greedy-opponent checkpoint games. The 31 interrupted
 games remain in the original directory. New results and paired estimates go
 under `diagnostics/mini-opponent-source-finish/`.
+
+#### Completed opponent-source result (2027-01-02)
+
+| Checkpoint | Wins / 32 | Seat 1 | Seat 2 | Searches at 64 | Arena time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen Gen1 | 13 (40.6%) | 9/16 | 4/16 | 1,436 | 17.7 min |
+| Self-play fit | 9 (28.1%) | 6/16 | 3/16 | 3,012 | 40.8 min |
+| Greedy-opponent fit | 7 (21.9%) | 4/16 | 3/16 | 2,357 | 29.1 min |
+
+Greedy-opponent replay trailed matched self-play by **6.25 percentage points**
+(95% board-paired bootstrap interval **−21.88 to +9.38**). Relative to frozen
+Gen1, the differences were **−12.50 pp** (self-play, **−37.50 to +9.38**) and
+**−18.75 pp** (greedy-opponent, **−37.50 to 0.00**). All 96 games were valid,
+with no draws, timeouts or inference failures. The exact visit histograms,
+seat schedules, rules and model/binary identities matched the design, and
+both queues drained in every arm. Keep frozen Gen1; this pilot does not
+support more training on the same mixed-opponent recipe.
+
+### Greedy-prior development screen
+
+Test whether greedy action preferences and Gen1 value estimates work better
+together. On 32 new seat-swapped Mini pairs against frozen greedy, compare
+Gen1's standard combined guidance to the same search using the existing
+greedy prior (75% greedy action plus 25% uniform over legal actions). Hold
+the Gen1 leaf evaluator, 64-visit cap, full-game search and all other search
+limits fixed. Verify that the candidate applies local priors without remote
+policy calls and that both arms still use neural leaf evaluations. Audit
+exact visits, failures, runtime and whole-board paired wins. Check setup
+families against frozen validation, the full checkpoint training lineages
+and all earlier development schedules. Treat any improvement as an indication
+for further Mini development, with confirmation on a separate allocation.

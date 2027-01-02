@@ -7,6 +7,7 @@ using System.Text.Encodings.Web;
 using Gimbur;
 using Gimbur.Rules;
 using Kjarni;
+using Microsoft.FSharp.Core;
 using static Kjarni.MCTS.Algorithm;
 
 namespace Gimbur.Cli;
@@ -33,6 +34,7 @@ internal enum AiKind
     ServerMcts,
     ServerMctsNn,
     NnOnePlyCoverSetup,
+    NnOnePlyGreedyPrior,
 }
 
 /// <summary>
@@ -548,6 +550,12 @@ internal class BenchmarkRunner
             return 2;
         }
 
+        if (_options.Players.Contains(AiKind.NnOnePlyGreedyPrior) && _options.Guidance != SearchGuidance.Combined)
+        {
+            Console.Error.WriteLine("nn-one-ply-greedy-prior requires combined guidance (local greedy priors and neural leaf values).");
+            return 2;
+        }
+
         using var modelEvidence = _options.ModelDigests is { } digests
             ? new BenchmarkModelEvidence(digests) : null;
         modelEvidence?.Verify();
@@ -941,14 +949,18 @@ internal class BenchmarkRunner
     private IBenchmarkPlayer CreatePlayer(AiKind kind, string nnUrl, string? modelId, Random searchRandom, int seats)
     {
         var nnClient = _nnClients.GetValueOrDefault(nnUrl);
-        MctsPlayer OnePly(bool coverSetupActions = false) => new(
+        MctsPlayer OnePly(bool coverSetupActions = false, bool greedyPrior = false) => new(
             new MCTSConfig(
                 searchTime.NewMilliSeconds(_options.SearchTimeMs),
                 _options.MaxSimulations,
                 0,
                 Math.Sqrt(2.0),
                 int.MaxValue,
-                _options.Guidance == SearchGuidance.ValueOnly ? null : PriorClientPool.Get(nnUrl, includeValues: false),
+                greedyPrior
+                    ? FSharpOption<IPriorClient>.Some(new GreedyPriorClient())
+                    : _options.Guidance == SearchGuidance.ValueOnly
+                        ? null
+                        : FSharpOption<IPriorClient>.Some(PriorClientPool.Get(nnUrl, includeValues: false)),
                 _options.Guidance == SearchGuidance.PriorOnly ? null : CatanStateLeafEvaluatorPool.Get(nnUrl),
                 null,
                 1,
@@ -993,6 +1005,7 @@ internal class BenchmarkRunner
             AiKind.NnValueMainGame => new PhaseSwitchingPlayer(
                 new GreedyPlayer(), new NnValuePlayer(nnClient!)),
             AiKind.NnOnePly => OnePly(),
+            AiKind.NnOnePlyGreedyPrior => OnePly(greedyPrior: true),
             AiKind.NnOnePlyCoverSetup => OnePly(coverSetupActions: true),
             AiKind.NnOnePlyPlacement => new PhaseSwitchingPlayer(
                 OnePly(), new GreedyPlayer()),
@@ -1020,7 +1033,8 @@ internal class BenchmarkRunner
     private static bool UsesNn(AiKind[] players) =>
         players.Any(ai => ai is AiKind.Nn or AiKind.NnPlacement or AiKind.NnMainGame
             or AiKind.NnValue or AiKind.NnValuePlacement or AiKind.NnValueMainGame
-             or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame or AiKind.NnOnePlyCoverSetup);
+             or AiKind.NnOnePly or AiKind.NnOnePlyPlacement or AiKind.NnOnePlyMainGame
+             or AiKind.NnOnePlyCoverSetup or AiKind.NnOnePlyGreedyPrior);
 
     internal static string?[] ResolveServerModelIds(BenchmarkOptions options)
     {
