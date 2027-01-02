@@ -479,3 +479,13 @@ alongside `cutoff-audit.json`; no between-checkpoint paired estimate is reported
 The pilot produced two verified checkpoints but did not complete the
 opponent-source comparison. Retain frozen Gen1 as the reference. The
 confirmatory Mini win-rate gate remains unmet, and Phase 1 remains unallocated.
+
+#### Arena resumed (2027-01-02)
+
+After the compute deadline was lifted, the serial arena resumed on the
+original 16 seat-swapped pairs with the same checkpoint digests, binaries,
+rules, and 64-visit budget. The completed frozen Gen1 arm is reused. Run
+all 32 self-play checkpoint games again to obtain a complete inference
+audit, then run the 32 greedy-opponent checkpoint games. The 31 interrupted
+games remain in the original directory. New results and paired estimates go
+under `diagnostics/mini-opponent-source-finish/`.
