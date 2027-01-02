@@ -415,3 +415,30 @@ The mixed batch took 77.9 minutes versus 107.4 minutes for self-play on
 these seeds. Matching within each board's total-VP buckets leaves 1,346
 eligible seat-1 policy rows per arm before trainer sampling and symmetry
 expansion. Seat-2 generation is required before fitting either model.
+
+#### Generation complete (2027-01-02)
+
+All 40 scheduled games were accepted and all 24,748 legal moves replayed.
+Self-play had 19 wins and one labeled turn-limit timeout. With exploration
+enabled, Gen1 won 8/20 against greedy (5/10 in seat 1, 3/10 in seat 2).
+These are teacher-game outcomes, separate from the held-out screen.
+
+| Replay source | Searches at 64 total visits | Solved below 64 | Total visits | New visits | Generation time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Self-play | 12,703 | 91 | 814,968 | 401,288 | 200.0 min |
+| Gen1 vs. greedy | 5,604 | 22 | 359,004 | 311,725 | 153.8 min |
+
+The 6,328 greedy moves carried zero search visits. All batches had zero
+game-level inference errors or fallbacks; both server queues drained with
+zero rejects, expirations, failures, or leaf cancellations. The server
+logged 9,855 explicit prior cleanup cancellations across the two server
+lifetimes. The audit verified raw and derived export digests against the
+frozen allocation, source, rules, model, and binary identities.
+
+Matching left 2,683 new policy rows per arm before trainer sampling (1,346
+for seat 1 and 1,337 for seat 2). The existing VP sampler selects 11,649 rows
+in each arm, for 69,894 samples after symmetry expansion. It selects 635
+pilot rows in self-play and 628 in the greedy-opponent arm, with a corresponding
+seven-row difference in the common replay counts. The final sample budgets
+match; the final replay composition is slightly different. Training started
+with the same 48 older replay games and the frozen 9,816-sample validation set.
